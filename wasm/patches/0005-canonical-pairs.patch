@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 7bd226c..0e48313 100644
+index d7821aa..ed5dfce 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -967,6 +967,12 @@ B3_API void b3Shape_SetUserData( b3ShapeId shapeId, void* userData );
+@@ -971,6 +971,12 @@ B3_API void b3Shape_SetUserData( b3ShapeId shapeId, void* userData );
  /// from an event or query.
  B3_API void* b3Shape_GetUserData( b3ShapeId shapeId );
  
@@ -16,10 +16,10 @@ index 7bd226c..0e48313 100644
  /// This will optionally update the mass properties on the parent body.
  /// @see b3ShapeDef::density, b3Body_ApplyMassFromShapes
 diff --git a/include/box3d/types.h b/include/box3d/types.h
-index 20fd0ce..a0b9c1e 100644
+index a257f3f..d845b2b 100644
 --- a/include/box3d/types.h
 +++ b/include/box3d/types.h
-@@ -499,6 +499,13 @@ typedef struct b3ShapeDef
+@@ -532,6 +532,13 @@ typedef struct b3ShapeDef
  	/// Use this to store application specific shape data.
  	void* userData;
  
@@ -34,11 +34,11 @@ index 20fd0ce..a0b9c1e 100644
  	/// compound shapes.
  	b3SurfaceMaterial* materials;
 diff --git a/src/broad_phase.c b/src/broad_phase.c
-index 003c16a..8e56b92 100644
+index 1f5ce16..3b0b77f 100644
 --- a/src/broad_phase.c
 +++ b/src/broad_phase.c
-@@ -646,6 +646,33 @@ static void b3EnqueueTreeUpdate( b3World* world )
- 	}
+@@ -635,6 +635,33 @@ static void b3UpdateTreesTask( void* context )
+ 	b3TracyCZoneEnd( tree_task );
  }
  
 +// The order a step's new contacts are made in, which fixes their ids and so the order the solver
@@ -68,10 +68,10 @@ index 003c16a..8e56b92 100644
 +	return a->pairKey < b->pairKey;
 +}
 +
- void b3UpdateBroadPhasePairs( b3World* world )
+ bool b3BeginPairs( b3World* world )
  {
  	b3BroadPhase* bp = &world->broadPhase;
-@@ -716,28 +743,38 @@ void b3UpdateBroadPhasePairs( b3World* world )
+@@ -722,28 +749,38 @@ void b3EndPairs( b3World* world )
  		pairCount += world->taskContexts.data[i].pairKeys.count;
  	}
  
@@ -106,19 +106,19 @@ index 003c16a..8e56b92 100644
  	{
 -#define LESS( i, j ) ( pairKeys[(int)( i )] < pairKeys[(int)( j )] )
 +#define LESS( i, j ) b3PairOrderPrecedes( pairOrders + (int)( i ), pairOrders + (int)( j ) )
- #define SWAP( i, j )                                                                                                             \
- 	do                                                                                                                           \
- 	{                                                                                                                            \
--		uint64_t tmp_ = pairKeys[(int)( i )];                                                                                    \
--		pairKeys[(int)( i )] = pairKeys[(int)( j )];                                                                             \
--		pairKeys[(int)( j )] = tmp_;                                                                                             \
-+		b3PairOrder tmp_ = pairOrders[(int)( i )];                                                                               \
-+		pairOrders[(int)( i )] = pairOrders[(int)( j )];                                                                         \
-+		pairOrders[(int)( j )] = tmp_;                                                                                           \
- 	}                                                                                                                            \
+ #define SWAP( i, j )                                                                                                   \
+ 	do                                                                                                                 \
+ 	{                                                                                                                  \
+-		uint64_t tmp_ = pairKeys[(int)( i )];                                                                          \
+-		pairKeys[(int)( i )] = pairKeys[(int)( j )];                                                                   \
+-		pairKeys[(int)( j )] = tmp_;                                                                                   \
++		b3PairOrder tmp_ = pairOrders[(int)( i )];                                                                       \
++		pairOrders[(int)( i )] = pairOrders[(int)( j )];                                                                 \
++		pairOrders[(int)( j )] = tmp_;                                                                                  \
+ 	}                                                                                                                  \
  	while ( 0 )
  
-@@ -749,12 +786,13 @@ void b3UpdateBroadPhasePairs( b3World* world )
+@@ -755,12 +792,13 @@ void b3EndPairs( b3World* world )
  
  	for ( int i = 0; i < keyCount; ++i )
  	{
@@ -135,7 +135,7 @@ index 003c16a..8e56b92 100644
  		B3_VALIDATE( duplicate == false );
  		if ( duplicate )
  		{
-@@ -771,7 +809,7 @@ void b3UpdateBroadPhasePairs( b3World* world )
+@@ -777,7 +815,7 @@ void b3EndPairs( b3World* world )
  		b3CreateContact( world, shapeA, shapeB, childIndex );
  	}
  
@@ -145,7 +145,7 @@ index 003c16a..8e56b92 100644
  	b3StackFree( alloc, bp->movedSiblings );
  	bp->movedSiblings = NULL;
 diff --git a/src/shape.c b/src/shape.c
-index 9a00135..37237b3 100644
+index a0271c7..9a51847 100644
 --- a/src/shape.c
 +++ b/src/shape.c
 @@ -172,6 +172,7 @@ static b3Shape* b3CreateShapeInternal( b3World* world, b3Body* body, b3WorldTran
@@ -156,7 +156,7 @@ index 9a00135..37237b3 100644
  	shape->flags = 0;
  	shape->crushForce = 0.0f;
  	shape->crushPlastic = false;
-@@ -1169,6 +1170,20 @@ void* b3Shape_GetUserData( b3ShapeId shapeId )
+@@ -1173,6 +1174,20 @@ void* b3Shape_GetUserData( b3ShapeId shapeId )
  	return shape->userData;
  }
  
@@ -178,7 +178,7 @@ index 9a00135..37237b3 100644
  {
  	b3World* world = b3GetWorld( shapeId.world0 );
 diff --git a/src/shape.h b/src/shape.h
-index cadf099..1c47a0d 100644
+index f05072f..dbf9f4d 100644
 --- a/src/shape.h
 +++ b/src/shape.h
 @@ -56,6 +56,9 @@ typedef struct b3Shape
@@ -192,7 +192,7 @@ index cadf099..1c47a0d 100644
  	uint16_t generation;
  
 diff --git a/src/solver.c b/src/solver.c
-index f1f9065..3e82372 100644
+index 3eac0d2..ac81772 100644
 --- a/src/solver.c
 +++ b/src/solver.c
 @@ -24,6 +24,8 @@
@@ -204,7 +204,7 @@ index f1f9065..3e82372 100644
  
  // these are useful for solver testing
  #define ITERATIONS 1
-@@ -312,6 +314,14 @@ static void b3SolveJointsTask( b3SolverBlock block, b3StepContext* context, bool
+@@ -304,6 +306,14 @@ static void b3SolveJointsTask( b3SolverBlock block, b3StepContext* context, bool
  }
  
  #define B2_MAX_CONTINUOUS_SENSOR_HITS 8
@@ -219,7 +219,7 @@ index f1f9065..3e82372 100644
  
  typedef struct b3ContinuousContext
  {
-@@ -330,8 +340,45 @@ typedef struct b3ContinuousContext
+@@ -322,8 +332,45 @@ typedef struct b3ContinuousContext
  	int distanceIterations;
  	int pushBackIterations;
  	int rootIterations;
@@ -265,7 +265,7 @@ index f1f9065..3e82372 100644
  // This is called from b3DynamicTree_Query for continuous collision
  static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* context )
  {
-@@ -375,8 +422,6 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
+@@ -367,8 +414,6 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
  	}
  
  	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
@@ -274,7 +274,7 @@ index f1f9065..3e82372 100644
  	B3_ASSERT( body->type == b3_staticBody || ( fastBodySim->flags & b3_isBullet ) );
  
  	// Skip bullets
-@@ -409,6 +454,22 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
+@@ -401,6 +446,22 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
  		}
  	}
  
@@ -297,7 +297,7 @@ index f1f9065..3e82372 100644
  	// todo does having a sweep on shapeA help with bullets?
  	b3Sweep sweepA = b3MakeRelativeSweep( bodySim, continuousContext->base );
  
-@@ -452,9 +513,20 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
+@@ -444,9 +505,20 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
  			continuousContext->rootIterations = b3MaxInt( continuousContext->rootIterations, output.rootIterations );
  		}
  	}
@@ -320,7 +320,7 @@ index f1f9065..3e82372 100644
  }
  
  static bool b3IsShapeFast( const b3Shape* shape, b3Vec3 centroid1, b3Vec3 centroid2, float rotationChord, float safetyFactor )
-@@ -519,6 +591,8 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+@@ -511,6 +583,8 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
  	context.base = base;
  	context.fastBodySim = fastBodySim;
  	context.fraction = 1.0f;
@@ -329,7 +329,7 @@ index f1f9065..3e82372 100644
  
  	bool isBullet = ( fastBodySim->flags & b3_isBullet ) != 0;
  	float safetyFactor = fastBody->safetyFactor;
-@@ -570,6 +644,13 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+@@ -562,6 +636,13 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
  			b3DynamicTree_Query( kinematicTree, sweptBox, B3_DEFAULT_MASK_BITS, false, b3ContinuousQueryCallback, &context );
  			b3DynamicTree_Query( dynamicTree, sweptBox, B3_DEFAULT_MASK_BITS, false, b3ContinuousQueryCallback, &context );
  		}

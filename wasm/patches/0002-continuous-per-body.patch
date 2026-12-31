@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index d9f5fdf..5113b78 100644
+index ee57b5b..a5836c4 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -764,6 +764,16 @@ B3_API void b3Body_SetBullet( b3BodyId bodyId, bool flag );
+@@ -779,6 +779,16 @@ B3_API void b3Body_SetBullet( b3BodyId bodyId, bool flag );
  /// Is this body a bullet?
  B3_API bool b3Body_IsBullet( b3BodyId bodyId );
  
@@ -20,10 +20,10 @@ index d9f5fdf..5113b78 100644
  /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for
  /// bodies that only rotate fast around an axis of symmetry.
 diff --git a/src/body.c b/src/body.c
-index 70bbc28..0896b70 100644
+index 811d2f6..9a1d0f2 100644
 --- a/src/body.c
 +++ b/src/body.c
-@@ -2495,6 +2495,34 @@ bool b3Body_IsBullet( b3BodyId bodyId )
+@@ -2435,6 +2435,34 @@ bool b3Body_IsBullet( b3BodyId bodyId )
  	return ( body->flags & b3_isBullet ) != 0;
  }
  
@@ -59,21 +59,21 @@ index 70bbc28..0896b70 100644
  {
  	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
 diff --git a/src/body.h b/src/body.h
-index b03063d..b5c01db 100644
+index 29cd7d2..7978034 100644
 --- a/src/body.h
 +++ b/src/body.h
-@@ -66,6 +66,9 @@ enum b3BodyFlags
+@@ -50,6 +50,9 @@ enum b3BodyFlags
  
- 	b3_enableGyroscopicTorque = 0x00010000,
+ 	b3_enableGyroscopicTorque = 0x00000800,
  
 +	// Continuous collision is off for this body.
-+	b3_disableContinuous = 0x00020000,
++	b3_disableContinuous = 0x00001000,
 +
- 	// All lock flags
- 	b3_allLocks = b3_lockLinearX | b3_lockLinearY | b3_lockLinearZ | b3_lockAngularX | b3_lockAngularY | b3_lockAngularZ,
- 
+ 	// These flags are transient per time step. These may be different across b3Body, b3BodySim, and b3BodyState.
+ 	b3_bodyTransientFlags = b3_isSpeedCapped | b3_hadTimeOfImpact,
+ };
 diff --git a/src/recording_ops.inl b/src/recording_ops.inl
-index df13ebe..f154149 100644
+index e073769..a9373f3 100644
 --- a/src/recording_ops.inl
 +++ b/src/recording_ops.inl
 @@ -74,6 +74,7 @@ B3_REC_OP( 0x38, BodyEnableContactRecycling, RET_NONE, ARG( BODYID, body ) ARG(
@@ -85,10 +85,10 @@ index df13ebe..f154149 100644
  // Shape create/destroy
  B3_REC_OP( 0x40, CreateSphereShape, RET_SHAPEID, ARG( BODYID, body ) ARG( SHAPEDEF, def ) ARG( SPHERE, sphere ) )
 diff --git a/src/replay.c b/src/replay.c
-index 78b73df..772f998 100644
+index ea33352..f97538b 100644
 --- a/src/replay.c
 +++ b/src/replay.c
-@@ -987,6 +987,11 @@ static void b3RecDispatch_BodyAllowFastRotation( const b3RecArgs_BodyAllowFastRo
+@@ -1014,6 +1014,11 @@ static void b3RecDispatch_BodyAllowFastRotation( const b3RecArgs_BodyAllowFastRo
  	b3Body_AllowFastRotation( b3RecMakeBodyId( rdr, a->body ), a->flag );
  }
  
@@ -101,10 +101,10 @@ index 78b73df..772f998 100644
  {
  	b3Body_EnableContactRecycling( b3RecMakeBodyId( rdr, a->body ), a->flag );
 diff --git a/src/solver.c b/src/solver.c
-index 236c848..f1f9065 100644
+index 7f5306c..3eac0d2 100644
 --- a/src/solver.c
 +++ b/src/solver.c
-@@ -792,7 +792,8 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
+@@ -781,7 +781,8 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
  
  			float safetyFactor = body->safetyFactor;
  			float maxMotion = b3MaxFloat( maxDeltaPosition, maxVelocity * timeStep );

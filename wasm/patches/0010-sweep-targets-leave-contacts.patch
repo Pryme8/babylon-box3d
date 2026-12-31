@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 3c33aa2..f1287a2 100644
+index 3f8263d..341df6f 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -790,11 +790,12 @@ B3_API float b3Body_GetAabbMargin( b3BodyId bodyId );
+@@ -805,11 +805,12 @@ B3_API float b3Body_GetAabbMargin( b3BodyId bodyId );
  /// Sweep this dynamic body against sweep targets alone (b3Body_SetSweepTarget), in place of its continuous collision
  /// against static bodies, whether that is enabled or not. Off by default. When it moves fast enough for continuous
  /// collision, and the world's is enabled, it is swept once the broad-phase is refit, as a bullet is, from the pose it
@@ -21,10 +21,10 @@ index 3c33aa2..f1287a2 100644
  
  /// Is this body swept against sweep targets alone?
 diff --git a/src/solver.c b/src/solver.c
-index d96ba2c..1e211e0 100644
+index 0072d9d..df68adf 100644
 --- a/src/solver.c
 +++ b/src/solver.c
-@@ -379,6 +379,24 @@ static int b3CompareContinuousCandidates( const void* a, const void* b )
+@@ -371,6 +371,24 @@ static int b3CompareContinuousCandidates( const void* a, const void* b )
  	return ( ca->shapeId > cb->shapeId ) - ( ca->shapeId < cb->shapeId );
  }
  
@@ -49,7 +49,7 @@ index d96ba2c..1e211e0 100644
  // This is called from b3DynamicTree_Query for continuous collision
  static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* context )
  {
-@@ -423,10 +441,12 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
+@@ -415,10 +433,12 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
  
  	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
  
@@ -64,7 +64,7 @@ index d96ba2c..1e211e0 100644
  		{
  			return true;
  		}
-@@ -785,10 +805,12 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+@@ -774,10 +794,12 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
  typedef struct b3SweepTargetNear
  {
  	b3World* world;
@@ -78,7 +78,7 @@ index d96ba2c..1e211e0 100644
  static bool b3SweepTargetNearCallback( int proxyId, uint64_t userData, void* context )
  {
  	B3_UNUSED( proxyId );
-@@ -796,7 +818,8 @@ static bool b3SweepTargetNearCallback( int proxyId, uint64_t userData, void* con
+@@ -785,7 +807,8 @@ static bool b3SweepTargetNearCallback( int proxyId, uint64_t userData, void* con
  	b3SweepTargetNear* near = context;
  	b3Shape* shape = b3Array_Get( near->world->shapes, (int)userData );
  	b3Body* body = b3Array_Get( near->world->bodies, shape->bodyId );
@@ -88,7 +88,7 @@ index d96ba2c..1e211e0 100644
  	{
  		return true;
  	}
-@@ -830,7 +853,7 @@ static void b3SolveSweepTargets( b3World* world, int bodySimIndex, b3TaskContext
+@@ -819,7 +842,7 @@ static void b3SolveSweepTargets( b3World* world, int bodySimIndex, b3TaskContext
  	b3AABB box1 = { b3Sub( sweep.c1, extent ), b3Add( sweep.c1, extent ) };
  	b3AABB box2 = { b3Sub( sweep.c2, extent ), b3Add( sweep.c2, extent ) };
  	b3AABB nearBox = b3OffsetAABB( b3AABB_Union( box1, box2 ), base );

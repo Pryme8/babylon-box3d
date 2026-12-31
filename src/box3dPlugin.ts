@@ -67,8 +67,12 @@ class Box3DBodyData {
         public slot: number
     ) {}
     public userMassProps: PhysicsMassProperties = {};
-    /** Box3D angular motion locks currently set on the body, bits x, y, z */
-    public angularLocks = 0;
+    /** the motion locks currently set on the native body: bits 0 to 2 linear x, y, z, 3 to 5 angular x, y, z */
+    public motionLocks = 0;
+    /** the angular locks its mass properties ask for, bits x, y, z */
+    public inertiaLocks = 0;
+    /** the motion locks set with setMotionLocks, bits as in motionLocks */
+    public userLocks = 0;
     /** Havok's EventType bits: 1 collision started, 2 collision continued, 4 collision finished */
     public eventMask = 0;
     public motionType = PhysicsMotionType.STATIC;
@@ -155,6 +159,57 @@ const enum Box3DJointType {
     FILTER = 5,
     WHEEL = 6,
     PARALLEL = 7,
+}
+
+/** The world axes a body may not move along or turn about, see {@link Box3DPlugin.setMotionLocks}. */
+export interface IBox3DMotionLocks {
+    linearX?: boolean;
+    linearY?: boolean;
+    linearZ?: boolean;
+    angularX?: boolean;
+    angularY?: boolean;
+    angularZ?: boolean;
+}
+
+/** The water a body floats in, see {@link Box3DPlugin.applyBuoyancy}. */
+export interface IBox3DBuoyancyOptions {
+    /** a world position on the water's surface */
+    surface: Vector3;
+    /** the surface's normal, out of the water (default up) */
+    normal?: Vector3;
+    /** the water's density in kg/m^3 (default 1000); lower it for a body that takes on water */
+    density?: number;
+    /** the water's velocity, a current that carries the body (default none) */
+    velocity?: Vector3;
+    /** how fast the water takes the body's velocity, in 1/s (default 1) */
+    linearDrag?: number;
+    /** how fast it takes its spin, in 1/s (default 1) */
+    angularDrag?: number;
+    /** whether to wake a sleeping body (default false, so a body floating at rest may sleep) */
+    wake?: boolean;
+}
+
+/** See {@link Box3DPlugin.applyWind}. */
+export interface IBox3DWindOptions {
+    /** how much of the body's own velocity counts against the wind's (default 1: a body as fast as the wind feels none) */
+    drag?: number;
+    /** the part of the force across the wind, which lifts flat shapes at an angle to it (default 0) */
+    lift?: number;
+    /** whether to wake a sleeping body (default false) */
+    wake?: boolean;
+}
+
+/**
+ * What Box3D adds to a COLLISION_CONTINUED event, a hit: the velocities the bodies began the step with, before the hit
+ * changed them. A body that breaks in a hit can give its pieces the velocity it had.
+ */
+export interface IBox3DHitEvent extends IPhysicsCollisionEvent {
+    /** the velocity of the collider's center of mass */
+    colliderVelocity: Vector3;
+    colliderAngularVelocity: Vector3;
+    /** the velocity of the other body's center of mass */
+    collidedAgainstVelocity: Vector3;
+    collidedAgainstAngularVelocity: Vector3;
 }
 
 /**
@@ -359,6 +414,7 @@ const enum Box3DShapeSync {
 const MOVE_STRIDE = 9;
 const CONTACT_STRIDE = 14;
 const SENSOR_STRIDE = 5;
+const HIT_VELOCITY_STRIDE = 12;
 const RAY_STRIDE = 11;
 
 /**
@@ -449,19 +505,19 @@ class MeshGeometryAccumulator {
  */
 const RequiredNativeExports = [
     "_bx_Body_AllowFastRotation", "_bx_Body_ApplyAngularImpulse", "_bx_Body_ApplyForce", "_bx_Body_ApplyLinearImpulse",
-    "_bx_Body_ApplyMassFromShapes", "_bx_Body_ApplyTorque", "_bx_Body_ComputeShapeMassData", "_bx_Body_EnableSleep", "_bx_Body_GetAABB",
+    "_bx_Body_ApplyBuoyancy", "_bx_Body_ApplyMassFromShapes", "_bx_Body_ApplyTorque", "_bx_Body_ApplyWind", "_bx_HitVelocitiesPtr", "_bx_Body_ComputeShapeMassData", "_bx_Body_EnableSleep", "_bx_Body_GetAABB",
     "_bx_Body_GetAngularDamping", "_bx_Body_GetAngularVelocity", "_bx_Body_GetGravityScale", "_bx_Body_GetLinearDamping",
     "_bx_Body_GetLinearVelocity", "_bx_Body_GetMassData", "_bx_Body_GetTransform", "_bx_Body_SetAngularDamping", "_bx_Body_SetAngularVelocity",
     "_bx_Body_SetAwake", "_bx_Body_SetEventFlags", "_bx_Body_SetGravityScale", "_bx_Body_SetLinearDamping", "_bx_Body_SetLinearVelocity",
-    "_bx_Body_GetClipPlane", "_bx_Body_SetClipPlane", "_bx_Body_SetMassDataFull","_bx_Body_SetMotionLocks", "_bx_Body_SetShape", "_bx_Body_SetTargetTransform", "_bx_Body_SetTransform",
+    "_bx_Body_GetClipPlane", "_bx_Body_SetClipPlane", "_bx_Body_SetMassDataFull", "_bx_Body_SetMotionLocks", "_bx_Body_SetShape", "_bx_Body_SetTargetTransform", "_bx_Body_SetTransform",
     "_bx_Body_GetSafetyFactor", "_bx_Body_SetSafetyFactor",
     "_bx_Body_SetType", "_bx_Body_SyncShapeDesc", "_bx_ComputeAlignedFrameB", "_bx_ContactEventsPtr", "_bx_CreateBody", "_bx_CreateJoint",
     "_bx_CreateWorld", "_bx_DebugIndexCount", "_bx_DebugIndicesPtr", "_bx_DebugPositionsPtr", "_bx_DestroyBody", "_bx_DestroyJoint",
     "_bx_DestroyWorld", "_bx_GetMaxWorkers", "_bx_GetRejectedSlotCount", "_bx_Joint_EnableLimit", "_bx_Joint_EnableMotor",
-    "_bx_Joint_EnableSpring", "_bx_Joint_IsValid",
+    "_bx_Joint_EnableSpring",
     "_bx_Joint_SetCollideConnected", "_bx_Joint_SetConstraintTuning", "_bx_Joint_SetLimits", "_bx_Joint_SetMaxMotorForce",
     "_bx_Joint_SetMotorSpeed", "_bx_Joint_SetSphericalMotor", "_bx_Joint_SetSphericalTarget", "_bx_Joint_SetSpring", "_bx_Joint_SetTarget",
-    "_bx_Joint_SetTwistLimits", "_bx_Joint_UpdateMotorFrame", "_bx_Joint_WakeBodies", "_bx_MoveEventsPtr", "_bx_RayHitsPtr", "_bx_Scratch", "_bx_ScratchF64",
+    "_bx_Joint_SetMaxSpringTorque", "_bx_Joint_SetTwistLimits", "_bx_Joint_WakeBodies", "_bx_MoveEventsPtr", "_bx_RayHitsPtr", "_bx_Scratch", "_bx_ScratchF64",
     "_bx_SensorEventsPtr", "_bx_ShapeDesc_AddChild", "_bx_ShapeDesc_BuildDebugGeometry", "_bx_ShapeDesc_CreateBox", "_bx_ShapeDesc_CreateCapsule",
     "_bx_ShapeDesc_CreateContainer", "_bx_ShapeDesc_CreateCylinder", "_bx_ShapeDesc_CreateHeightField", "_bx_ShapeDesc_CreateHull",
     "_bx_ShapeDesc_CreateMesh", "_bx_ShapeDesc_CreateSphere", "_bx_ShapeDesc_Destroy", "_bx_ShapeDesc_GetAABB", "_bx_ShapeDesc_GetCategoryBits",
@@ -535,7 +591,6 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
     private _bodyCollisionEndedObservable = new Map<number, Observable<IBasePhysicsCollisionEvent>>();
     private _touchedInstanceMeshes = new Set<Mesh>();
     /** spherical joints whose velocity motor target has to be re-expressed in world space every step */
-    private _motorJoints = new Set<number>();
     private _tmpVec3 = [new Vector3(), new Vector3(), new Vector3(), new Vector3()];
     private _tmpQuat = [new Quaternion(), new Quaternion(), new Quaternion()];
     private _warned = new Set<string>();
@@ -697,15 +752,6 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
                 continue;
             }
             this.setPhysicsBodyTransformation(physicsBody, physicsBody.transformNode);
-        }
-
-        for (const joint of this._motorJoints) {
-            // a joint whose bodies were destroyed is gone with them, drop it instead of holding the slot forever
-            if (this._b3._bx_Joint_IsValid(joint)) {
-                this._b3._bx_Joint_UpdateMotorFrame(joint);
-            } else {
-                this._motorJoints.delete(joint);
-            }
         }
 
         const deltaTime = this._useDeltaForWorldStep ? delta : this._fixedTimeStep;
@@ -901,6 +947,7 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
                 if (sibling) {
                     // a new instance behaves like the ones already there: same mass properties, events and activation
                     data.userMassProps = sibling.userMassProps;
+                    data.userLocks = sibling.userLocks;
                     data.eventMask = sibling.eventMask;
                     this._applyEventFlags(data);
                     if (sibling.activation !== PhysicsActivationControl.SIMULATION_CONTROLLED) {
@@ -1251,15 +1298,15 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
 
     private _internalUpdateMassProperties(data: Box3DBodyData): void {
         if (data.motionType !== PhysicsMotionType.DYNAMIC || data.activation === PhysicsActivationControl.ALWAYS_INACTIVE) {
-            // motion locks are world space velocity locks, they would fight a kinematic body's target transform
-            this._applyMotionLocks(data, false, false, false);
+            // motion locks would fight a kinematic body's target transform
+            this._applyMotionLocks(data, 0);
             return;
         }
         this._b3._bx_Body_ApplyMassFromShapes(data.slot);
         const user = data.userMassProps;
         const hasUser = !!user && (user.mass !== undefined || !!user.centerOfMass || !!user.inertia || !!user.inertiaOrientation);
         if (!hasUser) {
-            this._applyMotionLocks(data, false, false, false);
+            this._applyMotionLocks(data, 0);
             return;
         }
         const props = this._resolveMassProperties(data);
@@ -1297,36 +1344,39 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
      */
     private _applyLockedAxes(data: Box3DBodyData, locked: boolean[], orientation: Quaternion): void {
         const count = locked.filter(Boolean).length;
+        let locks = 0;
         if (count === 3) {
-            this._applyMotionLocks(data, true, true, true);
-            return;
+            locks = 7;
+        } else if (count === 2) {
+            this._b3._bx_Body_GetTransform(data.slot);
+            const s = this._scratch();
+            const bodyRotation = this._tmpQuat[0].set(s[3], s[4], s[5], s[6]);
+            const free = locked.indexOf(false);
+            const axis = this._tmpVec3[0].set(free === 0 ? 1 : 0, free === 1 ? 1 : 0, free === 2 ? 1 : 0);
+            axis.applyRotationQuaternionInPlace(orientation).applyRotationQuaternionInPlace(bodyRotation);
+            const components = [Math.abs(axis.x), Math.abs(axis.y), Math.abs(axis.z)];
+            const dominant = components.indexOf(Math.max(...components));
+            if (components[dominant] > 0.9999) {
+                locks = 7 & ~(1 << dominant);
+            }
         }
-        if (count !== 2) {
-            this._applyMotionLocks(data, false, false, false);
-            return;
-        }
-        this._b3._bx_Body_GetTransform(data.slot);
-        const s = this._scratch();
-        const bodyRotation = this._tmpQuat[0].set(s[3], s[4], s[5], s[6]);
-        const free = locked.indexOf(false);
-        const axis = this._tmpVec3[0].set(free === 0 ? 1 : 0, free === 1 ? 1 : 0, free === 2 ? 1 : 0);
-        axis.applyRotationQuaternionInPlace(orientation).applyRotationQuaternionInPlace(bodyRotation);
-        const components = [Math.abs(axis.x), Math.abs(axis.y), Math.abs(axis.z)];
-        const dominant = components.indexOf(Math.max(...components));
-        if (components[dominant] > 0.9999) {
-            this._applyMotionLocks(data, dominant !== 0, dominant !== 1, dominant !== 2);
-        } else {
-            this._applyMotionLocks(data, false, false, false);
-        }
+        this._applyMotionLocks(data, locks);
     }
 
-    private _applyMotionLocks(data: Box3DBodyData, x: boolean, y: boolean, z: boolean): void {
-        const locks = (x ? 1 : 0) | (y ? 2 : 0) | (z ? 4 : 0);
-        if (locks === data.angularLocks) {
+    /**
+     * Sets the native locks: those the mass properties ask for, and those of setMotionLocks. Only a simulated body has
+     * any.
+     */
+    private _applyMotionLocks(data: Box3DBodyData, inertiaLocks: number): void {
+        data.inertiaLocks = inertiaLocks;
+        const simulated = data.motionType === PhysicsMotionType.DYNAMIC && data.activation !== PhysicsActivationControl.ALWAYS_INACTIVE;
+        const locks = simulated ? data.userLocks | (inertiaLocks << 3) : 0;
+        if (locks === data.motionLocks) {
             return;
         }
-        data.angularLocks = locks;
-        this._b3._bx_Body_SetMotionLocks(data.slot, 0, 0, 0, x ? 1 : 0, y ? 1 : 0, z ? 1 : 0);
+        data.motionLocks = locks;
+        const bit = (index: number) => (locks >> index) & 1;
+        this._b3._bx_Body_SetMotionLocks(data.slot, bit(0), bit(1), bit(2), bit(3), bit(4), bit(5));
     }
 
     public computeMassProperties(body: PhysicsBody, instanceIndex?: number): PhysicsMassProperties {
@@ -1530,7 +1580,10 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
 
     private _registerShape(shape: PhysicsShape, slot: number, type: PhysicsShapeType): Box3DShapeData {
         if (!slot) {
-            throw new Error("Box3DPlugin: shape creation failed (degenerate geometry?)");
+            const hull = type === PhysicsShapeType.CONVEX_HULL || type === PhysicsShapeType.CYLINDER;
+            throw new Error(
+                `Box3DPlugin: shape creation failed (${hull ? "a hull has to be at least 5 mm thick, and 0.1% of its longest side" : "degenerate geometry?"})`
+            );
         }
         const data = new Box3DShapeData(slot, type);
         shape._pluginData = data;
@@ -2324,7 +2377,6 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
     }
 
     private _destroyJoint(joint: number): void {
-        this._motorJoints.delete(joint);
         this._b3._bx_DestroyJoint(joint);
     }
 
@@ -2460,13 +2512,6 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
         const hasPosition = states.some((state) => state?.motor === PhysicsConstraintMotorType.POSITION);
         const maxTorque = Math.max(...states.map((state) => (state?.motor === PhysicsConstraintMotorType.VELOCITY ? state.maxForce : 0)));
         b3._bx_Joint_SetSphericalMotor(joint, hasVelocity ? 1 : 0, velocity(swing1), velocity(swing2), velocity(twist), maxTorque);
-        const target = velocity(swing1) !== 0 || velocity(swing2) !== 0 || velocity(twist) !== 0;
-        if (hasVelocity && target) {
-            // the world space target has to follow body A as it turns
-            this._motorJoints.add(joint);
-        } else {
-            this._motorJoints.delete(joint);
-        }
         b3._bx_Joint_EnableSpring(joint, hasPosition ? 1 : 0);
         if (hasPosition) {
             const position = (state?: IAxisState) => (state?.motor === PhysicsConstraintMotorType.POSITION ? state.target : 0);
@@ -2493,6 +2538,8 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
                 b3._bx_Joint_EnableMotor(joint, 0);
                 b3._bx_Joint_EnableSpring(joint, 1);
                 b3._bx_Joint_SetSpring(joint, 5, 1);
+                // hinges only: Box3D's other springs have no limit. No force given means no limit.
+                b3._bx_Joint_SetMaxSpringTorque(joint, state.maxForce > 0 ? state.maxForce : 3.4e38);
                 b3._bx_Joint_SetTarget(joint, state.target);
                 break;
             default:
@@ -2743,6 +2790,91 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
     }
 
     /**
+     * Keeps a dynamic body from moving along, or turning about, the world's axes: for a 2D game in 3D, say, lock
+     * `linearZ`, `angularX` and `angularY`. A linear lock holds the center of mass where it is now, or where the body is
+     * put later. Replaces the locks set here before; the locks of a zero inertia component in the mass properties are
+     * kept beside them. Box3D can lock two angular axes or all three but not one alone, which throws; a zero inertia
+     * component makes the body very hard to turn about one axis instead. Box3D extension.
+     * @param body the body
+     * @param locks the axes to lock, none to unlock the body
+     * @param instanceIndex optional thin instance index
+     */
+    public setMotionLocks(body: PhysicsBody, locks: IBox3DMotionLocks, instanceIndex?: number): void {
+        const linear = (locks.linearX ? 1 : 0) | (locks.linearY ? 2 : 0) | (locks.linearZ ? 4 : 0);
+        const angular = (locks.angularX ? 1 : 0) | (locks.angularY ? 2 : 0) | (locks.angularZ ? 4 : 0);
+        if (angular === 1 || angular === 2 || angular === 4) {
+            throw new Error("Box3DPlugin: Box3D cannot lock one angular axis alone, lock two or all three.");
+        }
+        this._applyToBodyOrInstances(
+            body,
+            (data) => {
+                data.userLocks = linear | (angular << 3);
+                this._applyMotionLocks(data, data.inertiaLocks);
+            },
+            instanceIndex
+        );
+    }
+
+    /** The locks set with {@link setMotionLocks}. */
+    public getMotionLocks(body: PhysicsBody, instanceIndex?: number): Required<IBox3DMotionLocks> {
+        const bit = (index: number) => ((this._getPluginReference(body, instanceIndex).userLocks >> index) & 1) !== 0;
+        return { linearX: bit(0), linearY: bit(1), linearZ: bit(2), angularX: bit(3), angularY: bit(4), angularZ: bit(5) };
+    }
+
+    /**
+     * Floats a dynamic body: each of its convex shapes is pushed up by the weight of the water it displaces, and slowed
+     * by drag. The force lasts one step, so call this from {@link onBeforeWorldStepObservable} while the body may be in
+     * the water; a body wholly above the surface is left alone. A body floats when its density is below the water's.
+     * Box3D extension.
+     * @param body the body
+     * @param options the water
+     * @param instanceIndex optional thin instance index
+     */
+    public applyBuoyancy(body: PhysicsBody, options: IBox3DBuoyancyOptions, instanceIndex?: number): void {
+        const normal = options.normal ?? Vector3.UpReadOnly;
+        const velocity = options.velocity ?? Vector3.ZeroReadOnly;
+        const { surface } = options;
+        this._applyToBodyOrInstances(
+            body,
+            (data) =>
+                this._b3._bx_Body_ApplyBuoyancy(
+                    data.slot,
+                    normal.x,
+                    normal.y,
+                    normal.z,
+                    surface.x,
+                    surface.y,
+                    surface.z,
+                    options.density ?? 1000,
+                    velocity.x,
+                    velocity.y,
+                    velocity.z,
+                    options.linearDrag ?? 1,
+                    options.angularDrag ?? 1,
+                    options.wake ? 1 : 0
+                ),
+            instanceIndex
+        );
+    }
+
+    /**
+     * Blows on a dynamic body's convex shapes, by the area each one shows the wind. The force lasts one step, so call
+     * this from {@link onBeforeWorldStepObservable} while the wind blows. Box3D clamps it so it stays stable. Box3D
+     * extension.
+     * @param body the body
+     * @param wind the wind's velocity in world space
+     * @param options how the wind takes hold of the body
+     * @param instanceIndex optional thin instance index
+     */
+    public applyWind(body: PhysicsBody, wind: Vector3, options: IBox3DWindOptions = {}, instanceIndex?: number): void {
+        this._applyToBodyOrInstances(
+            body,
+            (data) => this._b3._bx_Body_ApplyWind(data.slot, wind.x, wind.y, wind.z, options.drag ?? 1, options.lift ?? 0, options.wake ? 1 : 0),
+            instanceIndex
+        );
+    }
+
+    /**
      * Creates a Box3D wheel joint between a chassis and a wheel body.
      * @param chassis the chassis body
      * @param wheel the wheel body
@@ -2952,9 +3084,19 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
             return;
         }
         const { records: buffer, refs } = this._readEvents(this._b3._bx_ContactEventsPtr(), count, CONTACT_STRIDE, 3);
+        let hitCount = 0;
+        for (let i = 0; i < count; i++) {
+            hitCount += buffer[i * CONTACT_STRIDE] === 2 ? 1 : 0;
+        }
+        // copied before any observer runs, like the records
+        const velocities = hitCount
+            ? new Float32Array(this._b3.HEAPF32.buffer, this._b3._bx_HitVelocitiesPtr(), hitCount * HIT_VELOCITY_STRIDE).slice()
+            : undefined;
+        let nextHit = 0;
         for (let i = 0; i < count; i++) {
             const o = i * CONTACT_STRIDE;
             const kind = buffer[o];
+            const hit = kind === 2 ? nextHit++ : -1;
             const refA = refs[i * 2];
             const refB = refs[i * 2 + 1];
             // a body disposed by an earlier observer has slot 0, its remaining events are dropped
@@ -2997,13 +3139,29 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
                 distance: 0,
                 impulse: buffer[o + 11],
             };
+            if (velocities && hit >= 0) {
+                const v = hit * HIT_VELOCITY_STRIDE;
+                const event = info as IBox3DHitEvent;
+                event.colliderVelocity = Vector3.FromArray(velocities, v);
+                event.colliderAngularVelocity = Vector3.FromArray(velocities, v + 3);
+                event.collidedAgainstVelocity = Vector3.FromArray(velocities, v + 6);
+                event.collidedAgainstAngularVelocity = Vector3.FromArray(velocities, v + 9);
+            }
             this.onCollisionObservable.notifyObservers(info);
             if (this._bodyCollisionObservable.size) {
                 this._bodyCollisionObservable.get(refA.data.slot)?.notifyObservers(info);
                 const obsB = this._bodyCollisionObservable.get(refB.data.slot);
                 if (obsB) {
+                    const event = info as IBox3DHitEvent;
+                    const swapped = hit >= 0 && {
+                        colliderVelocity: event.collidedAgainstVelocity,
+                        colliderAngularVelocity: event.collidedAgainstAngularVelocity,
+                        collidedAgainstVelocity: event.colliderVelocity,
+                        collidedAgainstAngularVelocity: event.colliderAngularVelocity,
+                    };
                     obsB.notifyObservers({
                         ...info,
+                        ...swapped,
                         collider: refB.body,
                         colliderIndex: refB.index,
                         collidedAgainst: refA.body,
@@ -3039,7 +3197,6 @@ export class Box3DPlugin implements IPhysicsEnginePluginV2 {
     }
 
     public dispose(): void {
-        this._motorJoints.clear();
         this.onCollisionObservable.clear();
         this.onCollisionEndedObservable.clear();
         this.onTriggerCollisionObservable.clear();

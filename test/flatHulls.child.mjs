@@ -1,6 +1,5 @@
 // Builds hulls from the flat point sets in fixtures/flat-hull-points.json through the shim's raw exports, in a
-// process of its own: before wasm/patches/0004 every one of them sent Box3D's hull builder round a loop that never
-// ended, and a test that calls into wasm cannot interrupt it. wasm.hulls.test.ts runs this under a watchdog, so a
+// process of its own: every one of them once sent Box3D's hull builder round a loop that never ended, and a test that calls into wasm cannot interrupt it. wasm.hulls.test.ts runs this under a watchdog, so a
 // regression fails the suite instead of hanging it.
 //
 //   node test/flatHulls.child.mjs [node | node-threads]

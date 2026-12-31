@@ -165,6 +165,13 @@ typedef struct bxBody
 	int clipEnabled;
 	double clipPlane[4];
 	uint64_t clipMask;
+	// Motion locks (bx_Body_SetMotionLocks): bits 0 to 2 the world's linear axes, 3 to 5 its angular ones. All three angular
+	// ones are Box3D's fixed rotation; the rest are held by a motion lock joint to a static body of their own, whose z is
+	// the free world axis lockFree when two angular axes are locked.
+	int locks;
+	int lockFree;
+	b3BodyId lockAnchor;
+	b3JointId lockJoint;
 } bxBody;
 
 #define BX_FEATURE_INDEX_BITS 20
@@ -234,8 +241,6 @@ typedef struct bxJoint
 {
 	b3JointId id;
 	int alive;
-	// spherical motor target as a relative angular velocity in joint frame A, converted to world space every step
-	b3Vec3 motorVelocity;
 } bxJoint;
 
 static bxJoint* s_joints;
@@ -557,10 +562,10 @@ static int bxEnsureWorkers( int threads )
 	return s_workerThreads < threads ? s_workerThreads : threads;
 }
 
-static void* bxEnqueueTask( b3TaskCallback* task, void* taskContext, void* userContext, const char* name )
+static void* bxEnqueueTask( b3TaskCallback* task, void* taskContext, void* userContext, b3TaskType type )
 {
 	( (void)( userContext ) );
-	( (void)( name ) );
+	( (void)( type ) );
 	int slot = atomic_fetch_add( &s_taskCount, 1 );
 	if ( slot >= BX_TASK_CAPACITY )
 	{
@@ -1014,10 +1019,13 @@ static int bxShapeIndex( const bxBody* body, b3ShapeId shapeId );
 static bxFloatBuffer s_moveEvents;
 static bxFloatBuffer s_contactEvents;
 static bxFloatBuffer s_sensorEvents;
+// Each hit event's velocities, beside its record
+static bxFloatBuffer s_hitVelocities;
 
 #define BX_MOVE_EVENT_STRIDE 9
 #define BX_CONTACT_EVENT_STRIDE 14
 #define BX_SENSOR_EVENT_STRIDE 5
+#define BX_HIT_VELOCITY_STRIDE 12
 
 BX_EXPORT float* bx_MoveEventsPtr( void )
 {
@@ -1027,6 +1035,14 @@ BX_EXPORT float* bx_MoveEventsPtr( void )
 BX_EXPORT float* bx_ContactEventsPtr( void )
 {
 	return s_contactEvents.data;
+}
+
+/// For each hit event of the last bx_World_GetContactEvents, in the order of their records: the velocities the two bodies
+/// began the step with, before the hit changed them: [vax, vay, vaz, wax, way, waz, vbx, vby, vbz, wbx, wby, wbz], v the
+/// velocity of the center of mass and w the angular velocity. Zero for a static body.
+BX_EXPORT float* bx_HitVelocitiesPtr( void )
+{
+	return s_hitVelocities.data;
 }
 
 BX_EXPORT float* bx_SensorEventsPtr( void )
@@ -1123,7 +1139,9 @@ BX_EXPORT int bx_World_GetContactEvents( int w )
 	b3ContactEvents events = b3World_GetContactEvents( worldId );
 	int total = events.beginCount + events.endCount + events.hitCount;
 	bxFloatBuffer_Reserve( &s_contactEvents, total * BX_CONTACT_EVENT_STRIDE );
+	bxFloatBuffer_Reserve( &s_hitVelocities, events.hitCount * BX_HIT_VELOCITY_STRIDE );
 	float* out = s_contactEvents.data;
+	float* velocities = s_hitVelocities.data;
 	int count = 0;
 
 	for ( int i = 0; i < events.beginCount; ++i )
@@ -1170,6 +1188,9 @@ BX_EXPORT int bx_World_GetContactEvents( int w )
 		out[9] = e->normal.y;
 		out[10] = e->normal.z;
 		out[11] = e->approachSpeed;
+		const b3Vec3 hitVelocities[4] = { e->linearVelocityA, e->angularVelocityA, e->linearVelocityB, e->angularVelocityB };
+		memcpy( velocities, hitVelocities, sizeof( hitVelocities ) );
+		velocities += BX_HIT_VELOCITY_STRIDE;
 		out += BX_CONTACT_EVENT_STRIDE;
 		count += 1;
 	}
@@ -1288,6 +1309,40 @@ static void bxDestroyHelpers( bxBody* body )
 	body->helperCount = 0;
 }
 
+// Holds a body's motion locks where the body is now: the lock joint keeps the position and the axis it is given, so it is
+// placed again when the body is put somewhere else or its center of mass moves. The anchor sits at the center of mass, so
+// the joint only sees small distances however far the body is from the origin, and a lock never turns the body.
+static void bxPlaceMotionLock( bxBody* body )
+{
+	if ( B3_IS_NULL( body->lockJoint ) || b3Joint_IsValid( body->lockJoint ) == false )
+	{
+		return;
+	}
+	// rotations that take z to the free axis by turning the axes round, x to y to z or back
+	b3Quat frame = b3Quat_identity;
+	if ( body->lockFree != 2 )
+	{
+		float h = body->lockFree == 0 ? 0.5f : -0.5f;
+		frame = ( b3Quat ){ { h, h, h }, 0.5f };
+	}
+	b3Body_SetTransform( body->lockAnchor, b3Body_GetWorldCenter( body->id ), frame );
+	b3Transform local;
+	local.p = b3Body_GetLocalCenter( body->id );
+	local.q = b3NormalizeQuat( b3InvMulQuat( b3Body_GetRotation( body->id ), frame ) );
+	b3Joint_SetLocalFrameB( body->lockJoint, local );
+}
+
+static void bxDestroyMotionLock( bxBody* body )
+{
+	// the joint goes with its anchor, and is gone already if Box3D destroyed the body
+	if ( B3_IS_NON_NULL( body->lockAnchor ) && b3Body_IsValid( body->lockAnchor ) )
+	{
+		b3DestroyBody( body->lockAnchor );
+	}
+	body->lockAnchor = b3_nullBodyId;
+	body->lockJoint = b3_nullJointId;
+}
+
 static void bxDescRelease( int slot );
 BX_EXPORT void bx_ShapeDesc_Destroy( int slot );
 
@@ -1323,6 +1378,7 @@ BX_EXPORT void bx_DestroyBody( int slot )
 	}
 	// b3DestroyBody destroys attached shapes and joints; free the geometry only once no shape can refer to it
 	bxDestroyHelpers( body );
+	bxDestroyMotionLock( body );
 	if ( b3Body_IsValid( body->id ) )
 	{
 		b3DestroyBody( body->id );
@@ -1366,6 +1422,7 @@ BX_EXPORT void bx_Body_SetTransform( int slot, double px, double py, double pz, 
 {
 	BX_BODY( slot );
 	b3Body_SetTransform( body->id, bxPos( px, py, pz ), bxQuat( qx, qy, qz, qw ) );
+	bxPlaceMotionLock( body );
 	if ( body->helperCount > 0 )
 	{
 		b3WorldTransform xf;
@@ -1803,11 +1860,89 @@ BX_EXPORT void bx_Body_AllowFastRotation( int slot, int flag )
 	b3Body_AllowFastRotation( body->id, flag != 0 );
 }
 
-BX_EXPORT void bx_Body_SetMotionLocks( int slot, int lx, int ly, int lz, int ax, int ay, int az )
+/// Locks the body's motion along (l) and about (a) the world's axes, replacing the locks it had. A linear lock holds the
+/// body's center of mass where it is now on that axis. Locking two angular axes leaves it turning about the third alone,
+/// and all three fix its rotation. Box3D has no lock for one angular axis alone, so that one is left out: returns 1 when
+/// every lock asked for is held, 0 otherwise. bx_Body_SetTransform moves a locked body, and it is held where it is put.
+BX_EXPORT int bx_Body_SetMotionLocks( int slot, int lx, int ly, int lz, int ax, int ay, int az )
+{
+	BX_BODY_RET( slot, 0 );
+	int linear = ( lx ? 1 : 0 ) | ( ly ? 2 : 0 ) | ( lz ? 4 : 0 );
+	int angular = ( ax ? 1 : 0 ) | ( ay ? 2 : 0 ) | ( az ? 4 : 0 );
+	int angularCount = ( ax ? 1 : 0 ) + ( ay ? 1 : 0 ) + ( az ? 1 : 0 );
+	int held = angularCount != 1;
+	if ( held == 0 )
+	{
+		angular = 0;
+	}
+	int locks = linear | ( angular << 3 );
+	if ( locks == body->locks )
+	{
+		return held;
+	}
+
+	bxDestroyMotionLock( body );
+	body->locks = locks;
+	b3Body_SetFixedRotation( body->id, angularCount == 3 );
+
+	int axisLock = angularCount == 2;
+	if ( linear != 0 || axisLock )
+	{
+		body->lockFree = axisLock ? ( ax == 0 ? 0 : ay == 0 ? 1 : 2 ) : 2;
+		b3WorldId worldId = bxGetWorld( body->world );
+		b3BodyDef anchorDef = b3DefaultBodyDef();
+		anchorDef.position = b3Body_GetWorldCenter( body->id );
+		body->lockAnchor = b3CreateBody( worldId, &anchorDef );
+
+		// the anchor's x, y and z are the world axes one, two and three after the free one
+		b3MotionLockJointDef def = b3DefaultMotionLockJointDef();
+		def.base.bodyIdA = body->lockAnchor;
+		def.base.bodyIdB = body->id;
+		def.lockLinearX = ( linear >> ( ( body->lockFree + 1 ) % 3 ) ) & 1;
+		def.lockLinearY = ( linear >> ( ( body->lockFree + 2 ) % 3 ) ) & 1;
+		def.lockLinearZ = ( linear >> body->lockFree ) & 1;
+		def.lockAngularXY = axisLock != 0;
+		body->lockJoint = b3CreateMotionLockJoint( worldId, &def );
+		bxPlaceMotionLock( body );
+	}
+	return held;
+}
+
+/// Pushes the body's convex shapes, sensors aside, up out of water: the weight of the water each one displaces, at its
+/// submerged part's center, and drag. The water's surface goes through (px, py, pz) with the normal (nx, ny, nz) out of
+/// it. density is the water's in kg/m^3, (vx, vy, vz) its current, and the drags are in 1/s. The force lasts one step, so
+/// call it before each; before the world's first step it does nothing.
+BX_EXPORT void bx_Body_ApplyBuoyancy( int slot, float nx, float ny, float nz, double px, double py, double pz, float density,
+									  float vx, float vy, float vz, float linearDrag, float angularDrag, int wake )
 {
 	BX_BODY( slot );
-	b3MotionLocks locks = { lx != 0, ly != 0, lz != 0, ax != 0, ay != 0, az != 0 };
-	b3Body_SetMotionLocks( body->id, locks );
+	b3Vec3 normal = b3Normalize( bxVec3( nx, ny, nz ) );
+	if ( b3LengthSquared( normal ) == 0.0f )
+	{
+		return;
+	}
+	for ( int i = 0; i < body->shapeCount; ++i )
+	{
+		if ( b3Shape_IsValid( body->shapes[i] ) && b3Shape_IsSensor( body->shapes[i] ) == false )
+		{
+			b3Shape_ApplyBuoyancy( body->shapes[i], normal, bxPos( px, py, pz ), density, bxVec3( vx, vy, vz ), linearDrag,
+								   angularDrag, wake != 0 );
+		}
+	}
+}
+
+/// Blows on the body's convex shapes, sensors aside, for one step: wind is its velocity, drag how much of the shape's own
+/// velocity counts against it, lift the part of the force across the wind. Box3D clamps the force so it stays stable.
+BX_EXPORT void bx_Body_ApplyWind( int slot, float wx, float wy, float wz, float drag, float lift, int wake )
+{
+	BX_BODY( slot );
+	for ( int i = 0; i < body->shapeCount; ++i )
+	{
+		if ( b3Shape_IsValid( body->shapes[i] ) && b3Shape_IsSensor( body->shapes[i] ) == false )
+		{
+			b3Shape_ApplyWind( body->shapes[i], bxVec3( wx, wy, wz ), drag, lift, wake != 0 );
+		}
+	}
 }
 
 /// scratch: [minx, miny, minz, maxx, maxy, maxz]
@@ -1906,6 +2041,7 @@ BX_EXPORT void bx_Body_SetMassDataFull( int slot, float mass, float cx, float cy
 	md.inertia.cy = bxVec3( ixy, iyy, iyz );
 	md.inertia.cz = bxVec3( ixz, iyz, izz );
 	b3Body_SetMassData( body->id, md );
+	bxPlaceMotionLock( body );
 }
 
 BX_EXPORT void bx_Body_SetMassData( int slot, float mass, float cx, float cy, float cz, float ixx, float iyy, float izz )
@@ -1917,19 +2053,17 @@ BX_EXPORT void bx_Body_SetMassData( int slot, float mass, float cx, float cy, fl
 BX_EXPORT void bx_Body_GetMotionLocks( int slot )
 {
 	BX_BODY( slot );
-	b3MotionLocks locks = b3Body_GetMotionLocks( body->id );
-	s_scratch[0] = locks.linearX ? 1.0f : 0.0f;
-	s_scratch[1] = locks.linearY ? 1.0f : 0.0f;
-	s_scratch[2] = locks.linearZ ? 1.0f : 0.0f;
-	s_scratch[3] = locks.angularX ? 1.0f : 0.0f;
-	s_scratch[4] = locks.angularY ? 1.0f : 0.0f;
-	s_scratch[5] = locks.angularZ ? 1.0f : 0.0f;
+	for ( int i = 0; i < 6; ++i )
+	{
+		s_scratch[i] = ( body->locks >> i ) & 1 ? 1.0f : 0.0f;
+	}
 }
 
 BX_EXPORT void bx_Body_ApplyMassFromShapes( int slot )
 {
 	BX_BODY( slot );
 	b3Body_ApplyMassFromShapes( body->id );
+	bxPlaceMotionLock( body );
 }
 
 BX_EXPORT int bx_Body_GetShapeCount( int slot )
@@ -2886,6 +3020,7 @@ BX_EXPORT void bx_Body_SetShape( int slot, int descSlot )
 		bxInstantiate( body, descSlot, b3Transform_identity, b3Vec3_one, 0, 1 );
 	}
 	b3Body_ApplyMassFromShapes( body->id );
+	bxPlaceMotionLock( body );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3112,6 +3247,7 @@ BX_EXPORT void bx_Body_SyncShapeDesc( int slot, int descSlot, int what )
 	if ( massChanged )
 	{
 		b3Body_ApplyMassFromShapes( body->id );
+		bxPlaceMotionLock( body );
 	}
 }
 
@@ -3261,6 +3397,7 @@ typedef enum bxJointType
 	bx_parallelJoint = 7,
 	bx_moverJoint = 8,
 	bx_pogoJoint = 9,
+	bx_tireJoint = 10,
 } bxJointType;
 
 /// Frames are read from scratch: [ax, ay, az, aqx, aqy, aqz, aqw, bx, by, bz, bqx, bqy, bqz, bqw]
@@ -3271,6 +3408,11 @@ typedef enum bxJointType
 /// Mover joints read the linear velocity [vx, vy, vz] from scratch[14..] and take the max force as param.
 /// Pogo joints read [nx, ny, nz, hertz, dampingRatio, restLength, maxTensionForce, maxCompressionForce, impulse,
 /// velocity] from scratch[14..]: the unit ground normal, the spring, its force limits, and the warm start.
+/// Tire joints, body A the ground and body B the vehicle with frame B at the wheel's mount, x the suspension's up and z the
+/// axle, read [nx, ny, nz, radius, halfWidth, maxSuspensionLength, restLength, suspensionHertz, suspensionDampingRatio,
+/// bumpDampingRatio, maxSuspensionForce, bumpStopHertz, bumpStopDampingRatio, lateralFriction, rollingFriction,
+/// rollingResistance, brakeForce, tireForceHeight, suspensionImpulse, stopImpulse, lateralImpulse, rollingImpulse] from
+/// scratch[14..]: the ground's unit normal, the tire, and the warm start from the joint it replaces.
 /// Returns the joint slot, 0 on failure.
 // Fills the shared part of a joint definition. The definition must come from its b3Default*JointDef function so every
 // field not set here keeps Box3D's default. In particular the force and torque thresholds default to FLT_MAX: a zeroed
@@ -3402,6 +3544,34 @@ BX_EXPORT int bx_CreateJoint( int w, int type, int bodyASlot, int bodyBSlot, int
 			def.impulse = p[8];
 			def.velocity = p[9];
 			jointId = b3CreatePogoJoint( worldId, &def );
+			break;
+		}
+		case bx_tireJoint:
+		{
+			b3TireJointDef def = b3DefaultTireJointDef();
+			bxFillJointBase( &def.base, bodyA, bodyB, collideConnected );
+			const float* p = s_scratch + 14;
+			def.normal = b3Normalize( bxVec3( p[0], p[1], p[2] ) );
+			def.radius = p[3];
+			def.halfWidth = p[4];
+			def.maxSuspensionLength = p[5];
+			def.restLength = p[6];
+			def.suspensionHertz = p[7];
+			def.suspensionDampingRatio = p[8];
+			def.bumpDampingRatio = p[9];
+			def.maxSuspensionForce = p[10];
+			def.bumpStopHertz = p[11];
+			def.bumpStopDampingRatio = p[12];
+			def.lateralFriction = p[13];
+			def.rollingFriction = p[14];
+			def.rollingResistance = p[15];
+			def.brakeForce = p[16];
+			def.tireForceHeight = p[17];
+			def.suspensionImpulse = p[18];
+			def.stopImpulse = p[19];
+			def.lateralImpulse = p[20];
+			def.rollingImpulse = p[21];
+			jointId = b3CreateTireJoint( worldId, &def );
 			break;
 		}
 		default:
@@ -3559,20 +3729,6 @@ BX_EXPORT void bx_Joint_EnableMotor( int slot, int flag )
 	}
 }
 
-/// Spherical joints take a relative angular velocity (angularVelocityB - angularVelocityA) in WORLD space. The target
-/// is stored in joint frame A here and converted, so the motor keeps meaning the same thing as body A turns. Call
-/// bx_Joint_UpdateMotorFrame once per step for joints with a non-zero target.
-BX_EXPORT void bx_Joint_UpdateMotorFrame( int slot )
-{
-	b3JointId id = bxGetJointId( slot );
-	if ( B3_IS_NULL( id ) || b3Joint_GetType( id ) != b3_sphericalJoint )
-	{
-		return;
-	}
-	b3Quat frameA = b3MulQuat( b3Body_GetRotation( b3Joint_GetBodyA( id ) ), b3Joint_GetLocalFrameA( id ).q );
-	b3SphericalJoint_SetMotorVelocity( id, b3RotateVector( frameA, s_joints[slot].motorVelocity ) );
-}
-
 /// Enables the spherical motor with a target relative angular velocity in joint frame A (x, y, z) and a torque limit.
 BX_EXPORT void bx_Joint_SetSphericalMotor( int slot, int enable, float x, float y, float z, float maxTorque )
 {
@@ -3581,10 +3737,9 @@ BX_EXPORT void bx_Joint_SetSphericalMotor( int slot, int enable, float x, float 
 	{
 		return;
 	}
-	s_joints[slot].motorVelocity = bxVec3( x, y, z );
 	b3SphericalJoint_EnableMotor( id, enable != 0 );
 	b3SphericalJoint_SetMaxMotorTorque( id, maxTorque );
-	bx_Joint_UpdateMotorFrame( slot );
+	b3SphericalJoint_SetMotorVelocity( id, bxVec3( x, y, z ) );
 }
 
 /// Target rotation of a spherical joint's spring: frame B relative to frame A.
@@ -3673,6 +3828,16 @@ BX_EXPORT void bx_Joint_EnableSpring( int slot, int flag )
 			break;
 		default:
 			break;
+	}
+}
+
+/// The most torque a revolute joint's spring may use, no limit by default. Other joints ignore it.
+BX_EXPORT void bx_Joint_SetMaxSpringTorque( int slot, float torque )
+{
+	b3JointId id = bxGetJointId( slot );
+	if ( B3_IS_NON_NULL( id ) && b3Joint_GetType( id ) == b3_revoluteJoint )
+	{
+		b3RevoluteJoint_SetMaxSpringTorque( id, torque );
 	}
 }
 
@@ -3912,6 +4077,66 @@ BX_EXPORT void bx_PogoJoint_GetState( int slot )
 	s_scratch[0] = b3PogoJoint_GetCurrentLength( id );
 	s_scratch[1] = b3PogoJoint_GetCurrentSpeed( id );
 	s_scratch[2] = b3PogoJoint_GetImpulse( id );
+}
+
+static b3JointId bxGetTireJoint( int slot )
+{
+	b3JointId id = bxGetJointId( slot );
+	return B3_IS_NON_NULL( id ) && b3Joint_GetType( id ) == b3_tireJoint ? id : b3_nullJointId;
+}
+
+/// Where the tire meets the ground, usually from a ray cast each step: the point in body A's space, the normal in the
+/// world's. A tire that meets another body needs a new joint.
+BX_EXPORT void bx_TireJoint_SetContact( int slot, float px, float py, float pz, float nx, float ny, float nz )
+{
+	b3JointId id = bxGetTireJoint( slot );
+	if ( B3_IS_NON_NULL( id ) )
+	{
+		b3TireJoint_SetContact( id, bxVec3( px, py, pz ), b3Normalize( bxVec3( nx, ny, nz ) ) );
+	}
+}
+
+/// Turns and moves the wheel's mount: frame B, as bx_CreateJoint reads it, from scratch[0..6].
+BX_EXPORT void bx_TireJoint_SetMount( int slot )
+{
+	b3JointId id = bxGetTireJoint( slot );
+	if ( B3_IS_NON_NULL( id ) )
+	{
+		b3Joint_SetLocalFrameB( id, bxTransform( s_scratch[0], s_scratch[1], s_scratch[2], s_scratch[3], s_scratch[4], s_scratch[5], s_scratch[6] ) );
+	}
+}
+
+/// The brake's force in newtons, held to what the tire's rolling friction allows.
+BX_EXPORT void bx_TireJoint_SetBrakeForce( int slot, float force )
+{
+	b3JointId id = bxGetTireJoint( slot );
+	if ( B3_IS_NON_NULL( id ) )
+	{
+		b3TireJoint_SetBrakeForce( id, force > 0.0f ? force : 0.0f );
+	}
+}
+
+/// scratch: [suspensionLength, normalForce, lateralForce, rollingForce, saturated, suspensionImpulse, stopImpulse,
+/// lateralImpulse, rollingImpulse], the last four the warm start of a joint that replaces this one. Returns 0, and zeros,
+/// when the slot holds no tire joint.
+BX_EXPORT int bx_TireJoint_GetState( int slot )
+{
+	memset( s_scratch, 0, 9 * sizeof( float ) );
+	b3JointId id = bxGetTireJoint( slot );
+	if ( B3_IS_NULL( id ) )
+	{
+		return 0;
+	}
+	s_scratch[0] = b3TireJoint_GetSuspensionLength( id );
+	s_scratch[1] = b3TireJoint_GetNormalForce( id );
+	s_scratch[2] = b3TireJoint_GetLateralForce( id );
+	s_scratch[3] = b3TireJoint_GetRollingForce( id );
+	s_scratch[4] = b3TireJoint_IsSaturated( id ) ? 1.0f : 0.0f;
+	s_scratch[5] = b3TireJoint_GetSuspensionImpulse( id );
+	s_scratch[6] = b3TireJoint_GetStopImpulse( id );
+	s_scratch[7] = b3TireJoint_GetLateralImpulse( id );
+	s_scratch[8] = b3TireJoint_GetRollingImpulse( id );
+	return 1;
 }
 
 // ---------------------------------------------------------------------------------------------

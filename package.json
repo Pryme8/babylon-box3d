@@ -6,7 +6,7 @@
     "author": "Andrew Butt",
     "repository": {
         "type": "git",
-        "url": "https://github.com/Pryme8/babylon-box3d"
+        "url": "git+https://github.com/Pryme8/babylon-box3d.git"
     },
     "keywords": [
         "babylon.js",

@@ -261,7 +261,7 @@ another layout or precision is refused.
 | `SIX_DOF` (`Physics6DoFConstraint`) | one Box3D joint chosen from the limits with Havok's axis rules, see below |
 | `SpringConstraint` | distance joint spring (`stiffness` in N/m like Havok) |
 | `COLLISION_STARTED` / `FINISHED` | contact begin / end touch events (started carries the manifold point, normal and normal impulse) |
-| `COLLISION_CONTINUED` | contact hit events (point, normal, approach speed as `impulse`) |
+| `COLLISION_CONTINUED` | contact hit events (point, normal, approach speed as `impulse`, and both bodies' velocities from before the hit, see below) |
 | `TRIGGER_ENTERED` / `EXITED` | sensor events |
 | thin instances | one Box3D body per instance |
 
@@ -303,6 +303,9 @@ build them. A mesh also takes `positionIndices`, three per triangle, wound so th
 const hull = new PhysicsShape({ type: PhysicsShapeType.CONVEX_HULL, parameters: { positions } }, scene);
 const road = new PhysicsShape({ type: PhysicsShapeType.MESH, parameters: { positions, positionIndices } }, scene);
 ```
+
+Box3D refuses a hull thinner than 5 mm, or than 0.1% of its longest side, and the plugin then throws. That goes for a
+`CONVEX_HULL` and a `CYLINDER`; a `BOX` may be thinner.
 
 A `CYLINDER` runs from `pointA` to `pointB`. Before 0.3.0 it was built half its height further along its axis.
 
@@ -348,7 +351,31 @@ through a stack), `setIsotropicInertiaTolerance` (how far from a sphere a body's
 torque is integrated) and `setBodySafetyFactor` (how far a body may move in a step, as a fraction of its smallest
 shape, before continuous collision sweeps it). `onBeforeWorldStepObservable` is notified with the step's time right
 before each world step. Babylon's `PhysicsCharacterController` runs on Havok internals and is not supported;
-[Character movers](#character-movers) are Box3D's own.
+[Character movers](#character-movers) are Box3D's own, and so are the [raycast wheels](#raycast-wheels).
+
+**Motion locks.** `plugin.setMotionLocks(body, { linearZ: true, angularX: true, angularY: true })` keeps a dynamic body
+from moving along, or turning about, the world's axes, which is a 2D game in 3D. A linear lock holds the center of mass
+where it is, or where the body is put later. Box3D can lock two angular axes or all three, not one alone, which throws.
+`{}` lets go, and `getMotionLocks` reads them back.
+
+**Water and wind.** `plugin.applyBuoyancy(body, { surface, normal, density, velocity, linearDrag, angularDrag })` floats
+a dynamic body on a plane of water: each convex shape is pushed up by the weight of the water it displaces, dragged, and
+carried by the current. `plugin.applyWind(body, wind, { drag, lift })` blows on it by the area each shape shows the wind.
+Either lasts one step, so call it before each:
+
+```ts
+plugin.onBeforeWorldStepObservable.add(() => {
+    plugin.applyBuoyancy(crate, { surface: new Vector3(0, waterLevel, 0), linearDrag: 2 });
+    plugin.applyWind(crate, new Vector3(6, 0, 0));
+});
+```
+
+**Hit velocities.** A `COLLISION_CONTINUED` event is an `IBox3DHitEvent`: `colliderVelocity`, `colliderAngularVelocity`,
+`collidedAgainstVelocity` and `collidedAgainstAngularVelocity` are what the bodies moved at before the hit changed them,
+so a body that breaks can give its pieces the velocity it had.
+
+**Hinge springs.** A hinge's `POSITION` motor pushes with at most its `maxForce`, in N m, where Box3D's springs had no
+limit before. None, or 0, is no limit.
 
 **Clip planes (portals).** `plugin.setBodyClipPlane(body, plane, collideMask?)` drops every contact point of the body
 on the plane's positive side, the side Babylon's own clip planes hide, so the plane that hides the part of a mesh gone
@@ -391,6 +418,8 @@ their velocity turned once their centre crosses, and the rim built from boxes on
 | `bx_World_EnableTimer`, `bx_World_IsTimerEnabled` | Box3D's clock for one world's steps, on by default, see [Patches to Box3D](#patches-to-box3d) |
 | `bx_Body_SetAabbMargin`, `bx_Body_GetAabbMargin` | the fat AABB margin of a body's shapes, see [Patches to Box3D](#patches-to-box3d) |
 | `bx_CreateJoint` with types 8 and 9, `bx_MoverJoint_SetLinearVelocity`, `bx_MoverJoint_SetMaxForce`, `bx_PogoJoint_Set`, `bx_PogoJoint_GetState`, `bx_Joint_SetLocalFrames` | Box3D's mover joint, which drives body B to a velocity relative to body A in the xz plane of B's frame with a limited force, and its pogo joint, a spring along a ray to the ground that sets the velocity the joint drives to and is rigid within its tension and compression limits. The dynamic mover is built from the two. Unlike Box3D's own setters, these wake the joint's bodies when a value changes |
+| `bx_CreateJoint` with type 10, `bx_TireJoint_SetContact`, `bx_TireJoint_SetMount`, `bx_TireJoint_SetBrakeForce`, `bx_TireJoint_GetState` | Box3D's tire joint, which `Box3DTire` drives |
+| `bx_Body_ApplyBuoyancy`, `bx_Body_ApplyWind`, `bx_HitVelocitiesPtr`, `bx_Joint_SetMaxSpringTorque` | what `applyBuoyancy`, `applyWind`, the hit velocities (12 floats per hit event, beside the contact events, whose stride is unchanged) and a hinge spring's limit are made of |
 | `bx_World_CollideMover`, `bx_MoverPlanesPtr`, `bx_SolveMoverPlanes`, `bx_World_CastMover`, `bx_ClipMoverVector`, `bx_Body_PushFromMover` | the geometric mover's queries: the planes a capsule touches, a move solved against them, the capsule cast along it, a velocity clipped by the planes that pushed, and the impulse a capsule moving at a velocity gives a dynamic body it touches |
 | `bx_Body_GetPointVelocity`, `bx_Body_GetLocalPoint` | the velocity of a world point carried by a body, and a world point in a body's frame |
 
@@ -437,13 +466,42 @@ drawing or game logic. The dynamic mover owns its node's rotation, which stays i
 way the character walks. `?demo=character` runs either one over stairs, a ramp, a slope too steep to walk, a moving
 platform and crates ([demo/src/character.ts](demo/src/character.ts)).
 
+## Raycast wheels
+
+`Box3DTire` ([src/box3dTire.ts](src/box3dTire.ts)) is a wheel without a body, on Box3D's tire joint: a ray finds the
+ground, and the joint holds the chassis up on a spring there, grips sideways up to its friction, and brakes. With
+no wheel body, unlike `createWheelJoint`, there is nothing to catch on the seams of a mesh, but it steps up a curb where
+a real wheel climbs it. Box3D calls the tire joint experimental, so it may change.
+
+```ts
+import { Box3DTire } from "babylon-box3d";
+
+const tires = mounts.map((mount) => new Box3DTire(plugin, chassis, { mount, radius: 0.35, suspensionTravel: 0.3, restLength: 0.4 }));
+plugin.onBeforeWorldStepObservable.add((dt) => {
+    tires[0].setSteeringAngle(steering); // radians
+    tires[1].setSteeringAngle(steering);
+    tires[2].setDriveForce(throttle * 2000); // newtons at the ground
+    tires[3].setDriveForce(throttle * 2000);
+    for (const tire of tires) {
+        tire.setBrakeForce(brake * 4000);
+        tire.update(dt);
+    }
+});
+```
+
+`mount` is the hub at full compression, in the chassis body's space. A `restLength` longer than `suspensionTravel`
+preloads the spring. `tireForceHeight` raises where the grip acts, which keeps a tall vehicle from rolling over in a
+turn. `getState` gives the suspension's length and the tire's forces, and `getWheelTransformToRef(position, rotation)`
+says where to draw the wheel in the chassis's space. A parked car sleeps, and wakes when it is driven or steered.
+
 ## Layout
 
 | path | what |
 | --- | --- |
 | `src/box3dPlugin.ts` | the plugin (`IPhysicsEnginePluginV2`) |
-| `src/index.ts` | package entry: `Box3DPlugin`, `Box3DWheelJoint`, `Box3DDynamicMover`, `Box3DGeometricMover`, `Box3D` (wasm factory), `LoadBox3D` |
+| `src/index.ts` | package entry: `Box3DPlugin`, `Box3DWheelJoint`, `Box3DDynamicMover`, `Box3DGeometricMover`, `Box3DTire`, `Box3D` (wasm factory), `LoadBox3D` |
 | `src/box3dMovers.ts` | Box3D's two character movers, see [Character movers](#character-movers) |
+| `src/box3dTire.ts` | the raycast wheel, see [Raycast wheels](#raycast-wheels) |
 | `src/loadBox3D.ts` | picks the single threaded or threaded wasm build for the page |
 | `wasm/box3d_shim.c` | C shim: flat, handle based API over box3d (`bx_*` functions) |
 | `wasm/build.mjs` | emcc build for `lib/esm`, `lib/umd` (global `Box3D`), `lib/node`, the threaded pair and the double precision builds |
@@ -508,11 +566,12 @@ take back:
 - Full tables, including sleep off, p95 and max step times, are in `bench/results`. Run `npm run bench`,
   `npm run bench -- --workers 4`, or open `bench.html` from `npm run demo` and set the worker count there.
 
-The tables above were measured on Box3D 47d7f7c. The Box3D commit this release builds from, 3362633, brought a new
+The tables above were measured on Box3D 47d7f7c. Box3D 3362633 then brought a new
 broad phase and a wide SIMD contact solver, and steps the same scenes 34% to 48% faster, single threaded, sleep on
 or off. That is the engine step alone, the two builds taking turns in one process
 (`bench/compareBuilds.mjs`, `bench/results/builds-2026-10-28.md`), measured on a machine busy with other work, so
 the percentages hold and the milliseconds there do not. Every pyramid stands to the same height in both.
+This release builds from Box3D 804557e, which steps them no slower than 3362633.
 
 ## Building
 
@@ -546,7 +605,6 @@ stays exactly upstream's commit, and a change to the patch set rebuilds every ob
 | --- | --- |
 | `0002-continuous-per-body.patch` | `b3Body_EnableContinuous` and `b3Body_IsContinuousEnabled` (shim: `bx_Body_EnableContinuous`, `bx_Body_IsContinuousEnabled`): continuous collision switched for one body. The world's switch still applies. A body made of many small shapes is swept shape by shape whenever its smallest shape moves fast enough, which can cost more than the rest of the step. |
 | `0003-crushable-contacts.patch` | `b3Shape_SetCrushLimit(shape, maxForce, plastic)`, `b3Shape_GetCrushLimit` and `b3Shape_IsCrushPlastic` (shim: `bx_Body_SetShapeCrush(body, i, maxForce, plastic)`, `bx_Body_GetShapeCrush`): each contact of a crushable shape pushes with at most `maxForce` newtons, the smaller of its two shapes' limits, shared between its points, so a body meeting something rigid decelerates over a distance instead of stopping within a step. A plastic contact gets no push-out and no restitution, so it keeps the overlap it reaches. Crushable contacts stay in the constraint graph's overflow color, which Box3D solves on its scalar path while colored contacts go to its wide SIMD solver, and there each point's accumulated impulse is clamped; a point still apart pushes only for the part of the substep after the surfaces meet. Rigid contacts are untouched, bit for bit. The limit may change every step, and a shape turning crushable or rigid keeps its contacts. |
-| `0004-hull-builder-fails-instead-of-spinning.patch` | `b3CreateHull` returns NULL where it used to loop forever. A flat or nearly flat point set a few metres from the origin (a crushed panel, a slab) can leave the builder's half-edge mesh inconsistent: a merge leaves two faces that share every edge and `b3HullBuilder_ConnectFaces` walks round them without end, or a face's ring stops closing and `b3NewellPlane` does. Such a call never returned and locked whatever made it. Now every walk over the mesh counts its steps against the edge pool, the merge loops count merges against the face pool, and the horizon's stack and edge list check their capacity, which only asserts guarded before. None of these limits can be reached by a consistent mesh, and a build that reaches one returns NULL (shim: `bx_ShapeDesc_CreateHull` and `bx_Body_SetShapeHull` return 0, and the plugin throws for a `CONVEX_HULL` shape). Hulls that were built before are built the same, bit for bit. |
 | `0005-canonical-pairs.patch` | `b3ShapeDef::featureKey`, `b3Shape_SetFeatureKey` and `b3Shape_GetFeatureKey` (shim: `bx_Body_SetFeatureKey`): a step's new pairs are sorted by the lower of their two shapes' feature keys, then the higher, then the pair key, before their contacts are made. Box3D sorts them by the pair key alone, which is made of the shape ids, so contact ids, and with them the order the solver meets contacts, follow the order the world made its shapes in, and the same shapes in reach could collide differently depending on how and when the world was built. Continuous collision gathers its candidates, sorts them by key and sweeps them in that order, since each sweep is clipped by the ones before it, where Box3D sweeps them in the order its tree gives them. Shapes without a key tie on it and fall back to the pair key, so a world without keys makes its contacts exactly as Box3D does. |
 | `0006-manifold-callback.patch` | `b3World_SetManifoldCallback(world, fcn, context)`: a `b3ManifoldFcn` called with all of a contact's manifolds after they are computed, mesh and height field contacts included, when either shape has pre-solve events on. It may remove points and manifolds and returns how many manifolds are left; a manifold left with no points is dropped and zero disables the contact for the step. Box3D's own pre-solve callback only sees the first point of the first manifold and is never called for meshes or height fields. While the callback is set it replaces the pre-solve callback for these contacts, which still runs for continuous collision, and these contacts are not recycled, so the callback sees every step. The shim uses it for clip planes (`bx_Body_SetClipPlane`); shapes without pre-solve events are untouched, bit for bit. |
 | `0007-timer-can-be-turned-off.patch` | `b3EnableTimer` and `b3IsTimerEnabled` (shim: `bx_World_EnableTimer(world, flag)` and `bx_World_IsTimerEnabled`, which set it around each of that world's steps): Box3D's clock, on by default. A step reads it dozens of times, only to time itself for the profile and to log stalls, and in WebAssembly each read is a call out to JavaScript that allocates. Off, `b3GetTicks` and the `b3GetMilliseconds` functions return zero without reading it: a step makes no call out, its timings (`getStats`) read zero and no stall is logged. Nothing in the simulation reads the clock, so a world steps the same, bit for bit, either way. |
@@ -554,11 +612,13 @@ stays exactly upstream's commit, and a change to the patch set rebuilds every ob
 | `0009-sweep-targets.patch` | `b3Body_SetSweepTargetsOnly(body, flag)`, `b3Body_SetSweepTarget(body, flag)` and their getters (shim: `bx_Body_SetSweepTargetsOnly`, `bx_Body_IsSweepTargetsOnly`, `bx_Body_SetSweepTarget`, `bx_Body_IsSweepTarget`): a dynamic body swept against the kinematic and dynamic bodies marked as targets alone, in place of its continuous collision against static bodies, whether that is on or not. Continuous collision sweeps a body against static shapes alone, so a body that moves further in a step than its speculative reach (2 cm) passes through a thin body that moves, such as a car at 40 m/s and 480 Hz, 8 cm a step, through a 2 cm post hinged to yield; a bullet is swept against everything, which for a car is every chunk against the road each step. A body swept against targets alone goes into the bullets' stage when it moves fast enough for continuous collision, and first asks the dynamic and kinematic trees for a target within its farthest extent of either end of its centre's path. With none, the step ends as it would have: finalize bounded its shapes as a slow body's and its contacts recycle, and the stage only advances its sweep. With one, each solid shape is swept against the targets, and a hit puts the body back to the time of impact, keeping its velocity, as continuous collision does. A body that hits nothing steps as it would unswept, bit for bit. |
 | `0010-sweep-targets-leave-contacts.patch` | A body swept against targets alone (0009) is swept against a target only until the two touch, anywhere; from then on their contacts carry them, crushing or not. 0009 swept a target whenever one of the body's shapes came near it from outside the time of impact's reach, touching or not, so a body riding along a target or pressing into one (a car scraping along a rail of posts, a post folding under it, a crushable chunk yielding and the one behind it coming up) was put back to the time of impact step after step: each step it lost up to a step's travel at its full velocity, and in a crash that holds it back. Telling whether a target touches the body is one walk of the target's contact list. |
 
-`test/wasm.patches.test.ts` covers 0002 and the broad phase under masks and groups, `test/wasm.crush.test.ts` covers 0003, `test/wasm.hulls.test.ts` covers 0004,
+`test/wasm.patches.test.ts` covers 0002 and the broad phase under masks and groups, `test/wasm.crush.test.ts` covers 0003,
 `test/wasm.canonicalPairs.test.ts` covers 0005, `test/wasm.clipPlane.test.ts` covers 0006, `test/wasm.timer.test.ts` covers 0007, `test/wasm.aabbMargin.test.ts` covers 0008
 and `test/wasm.sweepTargets.test.ts` covers 0009 and 0010.
 None has been offered upstream. `0001-broad-phase-prunes-by-mask.patch` went with Box3D 3362633, whose broad phase
 finds pairs tree against tree: a tree node carries no category bits, so there is nothing for a mask to prune by.
+`0004-hull-builder-fails-instead-of-spinning.patch` went with Box3D 804557e, whose hull builder refuses the flat point
+sets it used to loop on forever by itself (`test/wasm.hulls.test.ts`).
 
 **Crush accuracy.** Against a constant limit the crush depth lands within 1.5% of the continuous answer at 480 Hz
 with two substeps, and within 2% on a height field. What remains is Box3D's, not the patch's: its semi-implicit

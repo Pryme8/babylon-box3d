@@ -1,6 +1,7 @@
-// Box3D's hull builder on degenerate points (wasm/patches/0004), against the real wasm through the shim's raw exports.
-// Flat point sets far from the origin sent b3CreateHull round a loop that never ended, which locked whatever called
-// it. Now they make no hull, and quickly. Every hull that was built before comes out the same, bit for bit.
+// Box3D's hull builder on degenerate points, against the real wasm through the shim's raw exports. Flat point sets far
+// from the origin once sent b3CreateHull round a loop that never ended, which locked whatever called it. Box3D refuses
+// them itself since 804557e (a patch of ours did before), and quickly. It also refuses a hull thinner than 5 mm, or than
+// 0.1% of its longest side. Every other hull comes out as it did in 0.6.0, bit for bit.
 
 import { spawnSync } from "child_process";
 import { readFileSync } from "fs";
@@ -131,20 +132,6 @@ function OrdinarySets(): { name: string; points: number[] }[] {
         // a hexagonal prism lying along x + z, 0.6 m across and 1.5 m long
         prism.push(0.3 * a + 0.75, 0.3 * b, 0.3 * a - 0.75, 0.3 * a - 0.75, 0.3 * b, 0.3 * a + 0.75);
     }
-    const plate = BoxPoints([0, 0.5, 0], [0.5, 0.0025, 0.5]);
-    for (const [x, z] of [
-        [0, 0.5],
-        [0.5, 0],
-        [0, -0.5],
-        [-0.5, 0],
-    ]) {
-        plate.push(x, 0.5025, z, x, 0.4975, z);
-    }
-    // a chunk of a car's body 6.9 m from the origin, one corner pushed in 5 cm the way a crush first dents it
-    const dented = BoxPoints([2.2, 0.13, -6.5], [0.2, 0.15, 0.1]);
-    dented[21] -= 0.05;
-    dented[22] -= 0.05;
-    dented[23] -= 0.05;
     return [
         { name: "cube", points: BoxPoints([0, 0, 0], [0.5, 0.5, 0.5]) },
         { name: "far box", points: BoxPoints([40, 3, -12], [1, 0.2, 0.6]) },
@@ -152,9 +139,32 @@ function OrdinarySets(): { name: string; points: number[] }[] {
         { name: "cloud", points: cloudPoints },
         { name: "dense sphere", points: spherePoints },
         { name: "hexagonal prism", points: prism },
-        { name: "thin plate", points: plate },
-        { name: "dented chunk", points: dented },
+        { name: "thin plate", points: Plate(0.005) },
+        { name: "dented chunk", points: DentedChunk() },
     ];
+}
+
+/** A plate a metre square with a point in the middle of each edge, `halfThickness` either side of y = 0.5. */
+function Plate(halfThickness: number): number[] {
+    const plate = BoxPoints([0, 0.5, 0], [0.5, halfThickness, 0.5]);
+    for (const [x, z] of [
+        [0, 0.5],
+        [0.5, 0],
+        [0, -0.5],
+        [-0.5, 0],
+    ]) {
+        plate.push(x, 0.5 + halfThickness, z, x, 0.5 - halfThickness, z);
+    }
+    return plate;
+}
+
+/** A chunk of a car's body 6.9 m from the origin, one corner pushed in 5 cm the way a crush first dents it. */
+function DentedChunk(): number[] {
+    const dented = BoxPoints([2.2, 0.13, -6.5], [0.2, 0.15, 0.1]);
+    dented[21] -= 0.05;
+    dented[22] -= 0.05;
+    dented[23] -= 0.05;
+    return dented;
 }
 
 /** FNV-1a over the bits of the floats: the hull's points and its mass data. */
@@ -204,7 +214,7 @@ function HullOf(b3: any, points: number[], viaBody: boolean): { vertices: number
     return { vertices: floats / 3, fingerprint: Fingerprint(all) };
 }
 
-// Recorded from the 0.6.0 build, before the patch: vertex count and fingerprint of each ordinary hull.
+// Recorded from the 0.6.0 build (the thin plate, 1 cm thick, from 0.12.1): vertex count and fingerprint of each hull.
 const Before: Record<string, [number, string]> = {
     cube: [8, "49da656a"],
     "far box": [8, "c8b182b1"],
@@ -212,12 +222,39 @@ const Before: Record<string, [number, string]> = {
     cloud: [23, "f21954e9"],
     "dense sphere": [40, "0081d04f"],
     "hexagonal prism": [12, "6beb33c2"],
-    "thin plate": [8, "59d533f4"],
+    "thin plate": [8, "8101d2e6"],
     "dented chunk": [8, "4998e55f"],
 };
 
+describe("thin hulls", () => {
+    it("are refused under 5 mm, and under 0.1% of their longest side", () => {
+        const made = (points: number[]) => {
+            const pointer = plain._malloc(points.length * 4);
+            plain.HEAPF32.set(points, pointer >> 2);
+            const desc = plain._bx_ShapeDesc_CreateHull(pointer, points.length / 3);
+            plain._free(pointer);
+            if (desc) {
+                plain._bx_ShapeDesc_Destroy(desc);
+            }
+            return desc !== 0;
+        };
+        expect(made(Plate(0.0024))).toBe(false);
+        expect(made(Plate(0.0026))).toBe(true);
+        // 20 m long, so 2 cm is the least
+        expect(made(BoxPoints([0, 0, 0], [10, 0.0095, 1]))).toBe(false);
+        expect(made(BoxPoints([0, 0, 0], [10, 0.0105, 1]))).toBe(true);
+        // a box is made without the hull builder, and may be thinner
+        const box = plain._bx_ShapeDesc_CreateBox(1, 0.001, 1, 0, 0, 0, 0, 0, 0, 1);
+        const world = plain._bx_CreateWorld(0, -9.81, 0, 1);
+        const body = plain._bx_CreateBody(world, STATIC, 0, 0, 0, 0, 0, 0, 1, 1);
+        plain._bx_Body_SetShape(body, box);
+        expect(plain._bx_Body_GetShapeGeometry(body, 0) / 3).toBe(8);
+        plain._bx_DestroyWorld(world);
+    });
+});
+
 describe("ordinary hulls", () => {
-    it("come out as they did before the patch, bit for bit", () => {
+    it("come out as they did in 0.6.0, bit for bit", () => {
         const now: Record<string, [number, string]> = {};
         for (const set of OrdinarySets()) {
             const hull = HullOf(plain, set.points, false);

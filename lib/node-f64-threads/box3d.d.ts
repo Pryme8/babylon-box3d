@@ -83,6 +83,11 @@ export interface Box3DExports {
     _bx_MoveEventsPtr(): number;
     _bx_ContactEventsPtr(): number;
     _bx_SensorEventsPtr(): number;
+    /**
+     * For each hit event of the last `_bx_World_GetContactEvents`, in the order of their records, 12 floats: the linear and
+     * angular velocity of body A, then of body B, at the start of the step, before the hit changed them.
+     */
+    _bx_HitVelocitiesPtr(): number;
     _bx_World_GetMoveEvents(world: number): number;
     _bx_World_GetContactEvents(world: number): number;
     _bx_World_GetSensorEvents(world: number): number;
@@ -169,7 +174,20 @@ export interface Box3DExports {
     /** scratch: [kind (0 sphere, 1 capsule, 2 hull, -1 none), vertexCount, aabb min xyz, aabb max xyz] in the body's frame */
     _bx_Body_GetShapeInfo(body: number, index: number): void;
     _bx_Body_AllowFastRotation(body: number, flag: number): void;
-    _bx_Body_SetMotionLocks(body: number, lx: number, ly: number, lz: number, ax: number, ay: number, az: number): void;
+    /**
+     * Locks the body's motion along (l) and about (a) the world's axes, replacing the locks it had. A linear lock holds the
+     * center of mass where it is on that axis, or where `_bx_Body_SetTransform` puts it. Two angular axes locked leave it
+     * turning about the third alone. Box3D cannot lock one angular axis alone: that lock is left out, and the call
+     * returns 0 instead of 1.
+     */
+    _bx_Body_SetMotionLocks(body: number, lx: number, ly: number, lz: number, ax: number, ay: number, az: number): number;
+    /**
+     * Pushes the body's convex shapes up out of water, for one step: the surface goes through (px, py, pz) with the normal
+     * (nx, ny, nz) out of the water, density in kg/m^3, (vx, vy, vz) the current, the drags in 1/s.
+     */
+    _bx_Body_ApplyBuoyancy(body: number, nx: number, ny: number, nz: number, px: number, py: number, pz: number, density: number, vx: number, vy: number, vz: number, linearDrag: number, angularDrag: number, wake: number): void;
+    /** Blows on the body's convex shapes for one step, with a wind of velocity (wx, wy, wz). */
+    _bx_Body_ApplyWind(body: number, wx: number, wy: number, wz: number, drag: number, lift: number, wake: number): void;
     /** scratch: [minx, miny, minz, maxx, maxy, maxz] */
     _bx_Body_GetAABB(body: number): void;
     /** scratch: [mass, cx, cy, cz, ixx, iyy, izz, ixy, ixz, iyz] */
@@ -189,7 +207,7 @@ export interface Box3DExports {
         ixz: number,
         iyz: number
     ): void;
-    /** scratch: [lx, ly, lz, ax, ay, az], 1 where the motion is locked */
+    /** scratch: [lx, ly, lz, ax, ay, az], 1 where a lock is held */
     _bx_Body_GetMotionLocks(body: number): void;
     /** Mass data the body's shapes would give it whatever its type (Box3D keeps mass 0 on static and kinematic bodies). */
     _bx_Body_ComputeShapeMassData(body: number): void;
@@ -279,7 +297,7 @@ export interface Box3DExports {
     _bx_DebugIndicesPtr(): number;
     _bx_DebugIndexCount(): number;
 
-    // joints (type: 0 weld, 1 spherical, 2 revolute, 3 prismatic, 4 distance, 5 filter, 6 wheel, 7 parallel)
+    // joints (type: 0 weld, 1 spherical, 2 revolute, 3 prismatic, 4 distance, 5 filter, 6 wheel, 7 parallel, 8 mover, 9 pogo, 10 tire)
     /** Frames are read from scratch[0..13], type specific parameters from scratch[14..]. */
     _bx_CreateJoint(world: number, type: number, bodyA: number, bodyB: number, collideConnected: number, param: number): number;
     _bx_DestroyJoint(joint: number): void;
@@ -294,13 +312,13 @@ export interface Box3DExports {
     _bx_Joint_SetMotorSpeed(joint: number, speed: number): void;
     /** Spherical joints: target relative angular velocity in joint frame A, with a torque limit. */
     _bx_Joint_SetSphericalMotor(joint: number, enable: number, x: number, y: number, z: number, maxTorque: number): void;
-    /** Re-converts a spherical motor target to world space, call once per step while the target is non-zero. */
-    _bx_Joint_UpdateMotorFrame(joint: number): void;
     /** Spherical joints: target rotation of the spring, frame B relative to frame A. */
     _bx_Joint_SetSphericalTarget(joint: number, qx: number, qy: number, qz: number, qw: number): void;
     _bx_Joint_SetMaxMotorForce(joint: number, force: number): void;
     _bx_Joint_EnableSpring(joint: number, flag: number): void;
     _bx_Joint_SetSpring(joint: number, hertz: number, dampingRatio: number): void;
+    /** Revolute joints: the most torque the spring may use, no limit by default. */
+    _bx_Joint_SetMaxSpringTorque(joint: number, torque: number): void;
     _bx_Joint_SetTarget(joint: number, target: number): void;
     _bx_Joint_GetPosition(joint: number): number;
     /** Reads frame A from scratch[0..6] and pivot B from scratch[7..9], writes the frame B rotation to scratch[10..13]. */
@@ -312,6 +330,16 @@ export interface Box3DExports {
     _bx_WheelJoint_SetSuspension(joint: number, hertz: number, dampingRatio: number): void;
     /** Moves the joint's frames to scratch[0..13], as `_bx_CreateJoint` reads them. */
     _bx_Joint_SetLocalFrames(joint: number): void;
+    /** A tire joint's (type 10) contact: the point in body A's space, the unit normal in the world's. */
+    _bx_TireJoint_SetContact(joint: number, px: number, py: number, pz: number, nx: number, ny: number, nz: number): void;
+    /** A tire joint's mount, frame B, from scratch[0..6]: x the suspension's up, z the axle. */
+    _bx_TireJoint_SetMount(joint: number): void;
+    _bx_TireJoint_SetBrakeForce(joint: number, force: number): void;
+    /**
+     * scratch: [suspensionLength, normalForce, lateralForce, rollingForce, saturated, suspensionImpulse, stopImpulse,
+     * lateralImpulse, rollingImpulse]. Returns 0 when the slot holds no tire joint.
+     */
+    _bx_TireJoint_GetState(joint: number): number;
     /** A mover joint (type 8) drives body B to this velocity relative to body A. */
     _bx_MoverJoint_SetLinearVelocity(joint: number, vx: number, vy: number, vz: number): void;
     _bx_MoverJoint_SetMaxForce(joint: number, maxForce: number): void;

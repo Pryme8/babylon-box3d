@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 5113b78..7bd226c 100644
+index a5836c4..d7821aa 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -1014,6 +1014,22 @@ B3_API b3Filter b3Shape_GetFilter( b3ShapeId shapeId );
+@@ -1017,6 +1017,22 @@ B3_API b3Filter b3Shape_GetFilter( b3ShapeId shapeId );
  /// step (expensive)
  B3_API void b3Shape_SetFilter( b3ShapeId shapeId, b3Filter filter, bool invokeContacts );
  
@@ -26,7 +26,7 @@ index 5113b78..7bd226c 100644
  /// sensors.
  /// @see b3ShapeDef::isSensor
 diff --git a/src/constraint_graph.c b/src/constraint_graph.c
-index c5e3d3e..2b60bde 100644
+index 1eafa70..163f06c 100644
 --- a/src/constraint_graph.c
 +++ b/src/constraint_graph.c
 @@ -93,7 +93,12 @@ void b3AddContactToGraph( b3World* world, b3Contact* contact )
@@ -44,10 +44,10 @@ index c5e3d3e..2b60bde 100644
  		// Dynamic constraint colors cannot encroach on colors reserved for static constraints
  		for ( int i = 0; i < B3_DYNAMIC_COLOR_COUNT; ++i )
 diff --git a/src/contact.c b/src/contact.c
-index d200301..b71affa 100644
+index c0c8247..0bd4e4f 100644
 --- a/src/contact.c
 +++ b/src/contact.c
-@@ -243,6 +243,11 @@ void b3CreateContact( b3World* world, b3Shape* shapeA, b3Shape* shapeB, int chil
+@@ -312,6 +312,11 @@ void b3CreateContact( b3World* world, b3Shape* shapeA, b3Shape* shapeB, int chil
  		contact->flags |= b3_contactEnableContactEvents;
  	}
  
@@ -60,22 +60,22 @@ index d200301..b71affa 100644
  	{
  		contact->flags |= b3_enableSpeculativePoints;
 diff --git a/src/contact.h b/src/contact.h
-index c4388b3..200315c 100644
+index e3567af..7e5a153 100644
 --- a/src/contact.h
 +++ b/src/contact.h
-@@ -70,6 +70,10 @@ enum b3ContactFlags
- 
- 	// Enable speculative contact points
- 	b3_enableSpeculativePoints = 0x01000000,
+@@ -77,6 +77,10 @@ enum b3ContactFlags
+ 	// The narrow phase recycled this contact in the previous step. Recycling tends to persist, so
+ 	// this is used to skip prefetching the manifold in the narrow phase. Only used as a hint.
+ 	b3_simRecycleHint = 0x04000000,
 +
 +	// One of the shapes is crushable, so the contact is solved in the overflow color, on the scalar
 +	// path, with a clamped impulse
-+	b3_simCrushContact = 0x02000000,
++	b3_simCrushContact = 0x08000000,
  };
  
  // A contact edge is used to connect bodies and contacts together
 diff --git a/src/contact_solver.c b/src/contact_solver.c
-index ad41b41..2e84710 100644
+index 5111c91..778f2fa 100644
 --- a/src/contact_solver.c
 +++ b/src/contact_solver.c
 @@ -13,9 +13,7 @@
@@ -86,63 +86,66 @@ index ad41b41..2e84710 100644
  #include "shape.h"
 -#endif
  
- // todo clean this file up because it is only used for overflow now
+ // contact separation for sub-stepping
+ // s = s0 + dot(cB + rB - cA - rA, normal)
+@@ -124,8 +122,42 @@ void b3PrepareContacts_Overflow( b3StepContext* context )
+ 		contactConstraint->restitution = contact->restitution;
+ 		contactConstraint->rollingResistance = contact->rollingResistance;
  
-@@ -137,8 +135,39 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
- 			contactConstraint->restitution = contact->restitution;
- 			contactConstraint->rollingResistance = contact->rollingResistance;
- 
-+			// A crushable contact pushes with at most the smaller of its shapes' limits, shared between its points.
-+			float maxNormalImpulse = FLT_MAX;
-+			bool plastic = false;
-+			if ( contact->flags & b3_simCrushContact )
++		// A crushable contact pushes with at most the smaller of its shapes' limits, shared between its points.
++		float maxNormalImpulse = FLT_MAX;
++		bool plastic = false;
++		if ( contact->flags & b3_simCrushContact )
++		{
++			const b3Shape* shapeA = b3Array_Get( world->shapes, contact->shapeIdA );
++			const b3Shape* shapeB = b3Array_Get( world->shapes, contact->shapeIdB );
++			float forceA = ( shapeA->flags & b3_enableCrush ) ? shapeA->crushForce : FLT_MAX;
++			float forceB = ( shapeB->flags & b3_enableCrush ) ? shapeB->crushForce : FLT_MAX;
++			float maxForce = forceA <= forceB ? forceA : forceB;
++			plastic = forceA <= forceB ? shapeA->crushPlastic : shapeB->crushPlastic;
++
++			int totalPointCount = 0;
++			for ( int manifoldIndex = 0; manifoldIndex < manifoldCount; ++manifoldIndex )
 +			{
-+				const b3Shape* shapeA = b3Array_Get( world->shapes, contact->shapeIdA );
-+				const b3Shape* shapeB = b3Array_Get( world->shapes, contact->shapeIdB );
-+				float forceA = ( shapeA->flags & b3_enableCrush ) ? shapeA->crushForce : FLT_MAX;
-+				float forceB = ( shapeB->flags & b3_enableCrush ) ? shapeB->crushForce : FLT_MAX;
-+				float maxForce = forceA <= forceB ? forceA : forceB;
-+				plastic = forceA <= forceB ? shapeA->crushPlastic : shapeB->crushPlastic;
-+
-+				int totalPointCount = 0;
-+				for ( int manifoldIndex = 0; manifoldIndex < contact->manifoldCount; ++manifoldIndex )
-+				{
-+					totalPointCount += contact->manifolds[manifoldIndex].pointCount;
-+				}
-+
-+				if ( maxForce < FLT_MAX && totalPointCount > 0 )
-+				{
-+					maxNormalImpulse = maxForce * context->h / (float)totalPointCount;
-+				}
++				totalPointCount += contact->manifolds[manifoldIndex].pointCount;
 +			}
 +
-+			contactConstraint->maxNormalImpulse = maxNormalImpulse;
-+			contactConstraint->plastic = plastic;
-+			if ( plastic )
++			if ( maxForce < FLT_MAX && totalPointCount > 0 )
 +			{
-+				contactConstraint->restitution = 0.0f;
++				maxNormalImpulse = maxForce * context->h / (float)totalPointCount;
 +			}
 +
- 			// Only sample contact point normal velocity if needed.
--			bool haveRestitution = contact->restitution > 0.0f;
-+			bool haveRestitution = contactConstraint->restitution > 0.0f;
- 			bool hitEvents = ( contact->flags & b3_simEnableHitEvent ) != 0;
- 			bool sampleVelocity = haveRestitution || hitEvents;
- 			anyRestitution = anyRestitution || haveRestitution;
-@@ -199,9 +228,11 @@ void b3PrepareContacts_Mesh( b3SolverBlock block, b3StepContext* context )
++			// A crushable contact yields, so a time of impact does not make it rigid
++			separationFloor = -FLT_MAX;
++		}
++
++		contactConstraint->maxNormalImpulse = maxNormalImpulse;
++		contactConstraint->plastic = plastic;
++		if ( plastic )
++		{
++			contactConstraint->restitution = 0.0f;
++		}
++
+ 		// Only sample contact point normal velocity if needed.
+-		bool haveRestitution = contact->restitution > 0.0f;
++		bool haveRestitution = contactConstraint->restitution > 0.0f;
+ 		bool hitEvents = ( contact->flags & b3_simEnableHitEvent ) != 0;
+ 		bool sampleVelocity = haveRestitution || hitEvents;
+ 		anyRestitution = anyRestitution || haveRestitution;
+@@ -192,9 +224,11 @@ void b3PrepareContacts_Overflow( b3StepContext* context )
+ 				}
  
- 					float s = mp->separation;
- 					cp->baseSeparation = s - b3Dot( b3Sub( cp->rB, cp->rA ), normal );
--					cp->normalImpulse = warmStartScale * mp->normalImpulse;
-+					// The limit can drop between steps, so the warm start is held to it
-+					cp->normalImpulse = b3MinFloat( warmStartScale * mp->normalImpulse, maxNormalImpulse );
- 					cp->totalNormalImpulse = 0.0f;
- 					cp->restitutionImpulse = 0.0f;
-+					cp->maxImpulse = maxNormalImpulse;
+ 				cp->baseSeparation = s - b3Dot( b3Sub( cp->rB, cp->rA ), normal );
+-				cp->normalImpulse = warmStartScale * mp->normalImpulse;
++				// The limit can drop between steps, so the warm start is held to it
++				cp->normalImpulse = b3MinFloat( warmStartScale * mp->normalImpulse, maxNormalImpulse );
+ 				cp->totalNormalImpulse = 0.0f;
+ 				cp->restitutionImpulse = 0.0f;
++				cp->maxImpulse = maxNormalImpulse;
  
- 					b3Vec3 rA = cp->rA;
- 					b3Vec3 rB = cp->rB;
-@@ -421,6 +452,8 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
+ 				b3Vec3 rA = cp->rA;
+ 				b3Vec3 rB = cp->rB;
+@@ -407,6 +441,8 @@ void b3PushContacts_Overflow( b3StepContext* context )
  
  		b3Vec3 dp = b3Sub( stateB->deltaPosition, stateA->deltaPosition );
  		b3Softness softness = contactConstraint->softness;
@@ -151,7 +154,7 @@ index ad41b41..2e84710 100644
  
  		for ( int j = 0; j < manifoldCount; ++j )
  		{
-@@ -452,6 +485,13 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
+@@ -438,6 +474,13 @@ void b3PushContacts_Overflow( b3StepContext* context )
  					massScale = 1.0f;
  					impulseScale = 0.0f;
  				}
@@ -165,7 +168,7 @@ index ad41b41..2e84710 100644
  				else
  				{
  					// overlap bias is negative
-@@ -465,11 +505,28 @@ void b3PushContacts_Mesh( b3SolverBlock block, b3StepContext* context )
+@@ -451,11 +494,28 @@ void b3PushContacts_Overflow( b3StepContext* context )
  				b3Vec3 vrB = b3Add( vB, b3Cross( wB, rB ) );
  				float vn = b3Dot( b3Sub( vrB, vrA ), normal );
  
@@ -196,7 +199,7 @@ index ad41b41..2e84710 100644
  				deltaImpulse = newImpulse - cp->normalImpulse;
  				cp->normalImpulse = newImpulse;
  
-@@ -575,8 +632,8 @@ void b3SolveContacts_Mesh( b3SolverBlock block, b3StepContext* context )
+@@ -559,8 +619,8 @@ void b3SolveContacts_Overflow( b3StepContext* context )
  				// incremental normal impulse
  				float deltaImpulse = -cp->normalMass * ( vn + velocityBias );
  
@@ -207,7 +210,7 @@ index ad41b41..2e84710 100644
  				deltaImpulse = newImpulse - cp->normalImpulse;
  				cp->normalImpulse = newImpulse;
  				cp->totalNormalImpulse += newImpulse;
-@@ -773,7 +830,7 @@ void b3ApplyRestitution_Mesh( b3SolverBlock block, b3StepContext* context )
+@@ -756,7 +816,7 @@ void b3ApplyRestitution_Overflow( b3StepContext* context )
  
  				float impulse = -cp->normalMass * ( vn + velocityBias );
  
@@ -217,10 +220,10 @@ index ad41b41..2e84710 100644
  
  				float approachImpulse = b3MinFloat( b3MaxFloat( -cp->normalMass * vn, 0.0f ), b3MaxFloat( impulse, 0.0f ) );
 diff --git a/src/contact_solver.h b/src/contact_solver.h
-index d7773db..e976c19 100644
+index cd889db..629c1af 100644
 --- a/src/contact_solver.h
 +++ b/src/contact_solver.h
-@@ -16,6 +16,10 @@ typedef struct b3ManifoldConstraintPoint
+@@ -24,6 +24,10 @@ typedef struct b3ManifoldConstraintPoint
  	float restitutionImpulse;
  	float normalMass;
  	float leverArm;
@@ -231,7 +234,7 @@ index d7773db..e976c19 100644
  } b3ManifoldConstraintPoint;
  
  typedef struct b3ManifoldConstraint
-@@ -49,6 +53,12 @@ typedef struct b3ContactConstraint
+@@ -57,6 +61,12 @@ typedef struct b3ContactConstraint
  	float friction;
  	float restitution;
  	float rollingResistance;
@@ -245,22 +248,22 @@ index d7773db..e976c19 100644
  } b3ContactConstraint;
  
 diff --git a/src/recording_ops.inl b/src/recording_ops.inl
-index f154149..ce1a9e9 100644
+index a9373f3..493107f 100644
 --- a/src/recording_ops.inl
 +++ b/src/recording_ops.inl
-@@ -102,6 +102,7 @@ B3_REC_OP( 0x5C, ShapeSetName, RET_NONE, ARG( SHAPEID, shape ) ARG( STR, name )
- B3_REC_OP( 0x5D, ShapeSetMeshMaterial, RET_NONE, ARG( SHAPEID, shape ) ARG( MATERIAL, material ) ARG( I32, index ) )
- B3_REC_OP( 0x5E, ShapeSetHull, RET_NONE, ARG( SHAPEID, shape ) ARG( GEOMID, geometryId ) )
- B3_REC_OP( 0x5F, ShapeSetMesh, RET_NONE, ARG( SHAPEID, shape ) ARG( GEOMID, geometryId ) ARG( VEC3, scale ) )
-+B3_REC_OP( 0x60, ShapeSetCrushLimit, RET_NONE, ARG( SHAPEID, shape ) ARG( F32, maxForce ) ARG( BOOL, plastic ) )
+@@ -105,6 +105,7 @@ B3_REC_OP( 0x5F, ShapeSetMesh, RET_NONE, ARG( SHAPEID, shape ) ARG( GEOMID, geom
+ B3_REC_OP( 0x60, ShapeApplyBuoyancy, RET_NONE,
+ 		   ARG( SHAPEID, shape ) ARG( VEC3, waterNormal ) ARG( POSITION, waterPosition ) ARG( F32, density )
+ 			   ARG( VEC3, waterVelocity ) ARG( F32, linearDrag ) ARG( F32, angularDrag ) ARG( BOOL, wake ) )
++B3_REC_OP( 0x61, ShapeSetCrushLimit, RET_NONE, ARG( SHAPEID, shape ) ARG( F32, maxForce ) ARG( BOOL, plastic ) )
  
  // Joint create and destroy
  B3_REC_OP( 0x90, CreateParallelJoint, RET_JOINTID, ARG( WORLDID, world ) ARG( PARALLELJOINTDEF, def ) )
 diff --git a/src/replay.c b/src/replay.c
-index 772f998..694f112 100644
+index f97538b..38fdaea 100644
 --- a/src/replay.c
 +++ b/src/replay.c
-@@ -1124,6 +1124,11 @@ static void b3RecDispatch_ShapeSetFriction( const b3RecArgs_ShapeSetFriction* a,
+@@ -1151,6 +1151,11 @@ static void b3RecDispatch_ShapeSetFriction( const b3RecArgs_ShapeSetFriction* a,
  	b3Shape_SetFriction( b3RecMakeShapeId( rdr, a->shape ), a->friction );
  }
  
@@ -273,7 +276,7 @@ index 772f998..694f112 100644
  {
  	b3Shape_SetRestitution( b3RecMakeShapeId( rdr, a->shape ), a->restitution );
 diff --git a/src/shape.c b/src/shape.c
-index 7b21700..9a00135 100644
+index 36be48a..a0271c7 100644
 --- a/src/shape.c
 +++ b/src/shape.c
 @@ -5,6 +5,7 @@
@@ -293,7 +296,7 @@ index 7b21700..9a00135 100644
  	shape->flags |= def->enableSensorEvents ? b3_enableSensorEvents : 0;
  	shape->flags |= def->enableContactEvents ? b3_enableContactEvents : 0;
  	shape->flags |= def->enableCustomFiltering ? b3_enableCustomFiltering : 0;
-@@ -1349,6 +1352,91 @@ b3Filter b3Shape_GetFilter( b3ShapeId shapeId )
+@@ -1370,6 +1373,91 @@ b3Filter b3Shape_GetFilter( b3ShapeId shapeId )
  	return shape->filter;
  }
  
@@ -386,7 +389,7 @@ index 7b21700..9a00135 100644
  {
  	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
 diff --git a/src/shape.h b/src/shape.h
-index a9164d4..cadf099 100644
+index 96abb1f..f05072f 100644
 --- a/src/shape.h
 +++ b/src/shape.h
 @@ -22,6 +22,9 @@ typedef enum b3ShapeFlags

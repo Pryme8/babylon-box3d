@@ -5,7 +5,18 @@
 //   scene.enablePhysics(new Vector3(0, -9.81, 0), new Box3DPlugin(true, box3d));
 
 // the .js extension keeps the emitted dist/index.js importable by plain node ESM, not just by bundlers
-export { BOX3D_HEIGHT_FIELD_HOLE, Box3DPlugin, Box3DWheelJoint, type IBox3DPluginOptions, type IBox3DWheelJointOptions } from "./box3dPlugin.js";
+export {
+    BOX3D_HEIGHT_FIELD_HOLE,
+    Box3DPlugin,
+    Box3DWheelJoint,
+    type IBox3DBuoyancyOptions,
+    type IBox3DHitEvent,
+    type IBox3DMotionLocks,
+    type IBox3DPluginOptions,
+    type IBox3DWheelJointOptions,
+    type IBox3DWindOptions,
+} from "./box3dPlugin.js";
+export { Box3DTire, type IBox3DTireOptions } from "./box3dTire.js";
 export {
     Box3DDynamicMover,
     Box3DGeometricMover,

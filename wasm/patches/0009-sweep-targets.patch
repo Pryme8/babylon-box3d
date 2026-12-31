@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 39d4aa5..3c33aa2 100644
+index 2e43c45..3f8263d 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -787,6 +787,26 @@ B3_API void b3Body_SetAabbMargin( b3BodyId bodyId, float margin );
+@@ -802,6 +802,26 @@ B3_API void b3Body_SetAabbMargin( b3BodyId bodyId, float margin );
  /// The fat AABB margin this body gives its shapes, or zero for each shape's own.
  B3_API float b3Body_GetAabbMargin( b3BodyId bodyId );
  
@@ -30,10 +30,10 @@ index 39d4aa5..3c33aa2 100644
  /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for
  /// bodies that only rotate fast around an axis of symmetry.
 diff --git a/src/body.c b/src/body.c
-index 04f6e8c..32f8738 100644
+index 765450b..5729866 100644
 --- a/src/body.c
 +++ b/src/body.c
-@@ -2555,6 +2555,66 @@ bool b3Body_IsContinuousEnabled( b3BodyId bodyId )
+@@ -2495,6 +2495,66 @@ bool b3Body_IsContinuousEnabled( b3BodyId bodyId )
  	return ( body->flags & b3_disableContinuous ) == 0;
  }
  
@@ -101,24 +101,24 @@ index 04f6e8c..32f8738 100644
  {
  	b3World* world = b3GetUnlockedWorld( bodyId.world0 );
 diff --git a/src/body.h b/src/body.h
-index f08e63e..b8bb8cb 100644
+index 328f42e..d5f2cfb 100644
 --- a/src/body.h
 +++ b/src/body.h
-@@ -69,6 +69,12 @@ enum b3BodyFlags
+@@ -53,6 +53,12 @@ enum b3BodyFlags
  	// Continuous collision is off for this body.
- 	b3_disableContinuous = 0x00020000,
+ 	b3_disableContinuous = 0x00001000,
  
 +	// This dynamic body is swept against sweep targets alone, in place of its continuous collision
-+	b3_sweepTargetsOnly = 0x00040000,
++	b3_sweepTargetsOnly = 0x00002000,
 +
 +	// Bodies swept against sweep targets alone see this body
-+	b3_isSweepTarget = 0x00080000,
++	b3_isSweepTarget = 0x00004000,
 +
- 	// All lock flags
- 	b3_allLocks = b3_lockLinearX | b3_lockLinearY | b3_lockLinearZ | b3_lockAngularX | b3_lockAngularY | b3_lockAngularZ,
- 
+ 	// These flags are transient per time step. These may be different across b3Body, b3BodySim, and b3BodyState.
+ 	b3_bodyTransientFlags = b3_isSpeedCapped | b3_hadTimeOfImpact,
+ };
 diff --git a/src/recording_ops.inl b/src/recording_ops.inl
-index 7349c83..73adf1b 100644
+index c611976..efad986 100644
 --- a/src/recording_ops.inl
 +++ b/src/recording_ops.inl
 @@ -76,6 +76,8 @@ B3_REC_OP( 0x3A, BodyAllowFastRotation, RET_NONE, ARG( BODYID, body ) ARG( BOOL,
@@ -131,10 +131,10 @@ index 7349c83..73adf1b 100644
  // Shape create/destroy
  B3_REC_OP( 0x40, CreateSphereShape, RET_SHAPEID, ARG( BODYID, body ) ARG( SHAPEDEF, def ) ARG( SPHERE, sphere ) )
 diff --git a/src/replay.c b/src/replay.c
-index fd4dde6..b97ed9b 100644
+index c772e34..eb7e32a 100644
 --- a/src/replay.c
 +++ b/src/replay.c
-@@ -997,6 +997,16 @@ static void b3RecDispatch_BodySetAabbMargin( const b3RecArgs_BodySetAabbMargin*
+@@ -1024,6 +1024,16 @@ static void b3RecDispatch_BodySetAabbMargin( const b3RecArgs_BodySetAabbMargin*
  	b3Body_SetAabbMargin( b3RecMakeBodyId( rdr, a->body ), a->margin );
  }
  
@@ -152,10 +152,10 @@ index fd4dde6..b97ed9b 100644
  {
  	b3Body_EnableContactRecycling( b3RecMakeBodyId( rdr, a->body ), a->flag );
 diff --git a/src/solver.c b/src/solver.c
-index 3e82372..d96ba2c 100644
+index ac81772..0072d9d 100644
 --- a/src/solver.c
 +++ b/src/solver.c
-@@ -422,7 +422,19 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
+@@ -414,7 +414,19 @@ static bool b3ContinuousQueryCallback( int proxyId, uint64_t userData, void* con
  	}
  
  	b3Body* body = b3Array_Get( world->bodies, shape->bodyId );
@@ -176,7 +176,7 @@ index 3e82372..d96ba2c 100644
  
  	// Skip bullets
  	if ( body->flags & b3_isBullet )
-@@ -770,6 +782,182 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
+@@ -759,6 +771,179 @@ static void b3SolveContinuous( b3World* world, int bodySimIndex, b3TaskContext*
  	b3TracyCZoneEnd( ccd );
  }
  
@@ -211,7 +211,7 @@ index 3e82372..d96ba2c 100644
 +{
 +	b3TracyCZoneNC( sweep_targets, "Sweep Targets", b3_colorDarkGoldenRod, true );
 +
-+	b3SolverSet* awakeSet = b3Array_Get( world->solverSets, b3_awakeSet );
++	b3SolverSet* awakeSet = b3GetSolverSet( world, b3_awakeSet );
 +	b3BodySim* fastBodySim = b3Array_Get( awakeSet->bodySims, bodySimIndex );
 +	b3Body* fastBody = b3Array_Get( world->bodies, fastBodySim->bodyId );
 +
@@ -307,9 +307,6 @@ index 3e82372..d96ba2c 100644
 +		b3BodyState* fastBodyState = b3Array_Get( awakeSet->bodyStates, bodySimIndex );
 +		float timeLoss = ( 1.0f - context.fraction ) * dt;
 +		b3Vec3 dv = b3MulSV( -timeLoss * fastBodySim->gravityScale, world->gravity );
-+		dv.x = ( fastBodyState->flags & b3_lockLinearX ) ? 0.0f : dv.x;
-+		dv.y = ( fastBodyState->flags & b3_lockLinearY ) ? 0.0f : dv.y;
-+		dv.z = ( fastBodyState->flags & b3_lockLinearZ ) ? 0.0f : dv.z;
 +		fastBodyState->linearVelocity = b3Add( fastBodyState->linearVelocity, dv );
 +
 +		b3BodyMoveEvent* event = b3Array_Get( world->bodyMoveEvents, bodySimIndex );
@@ -359,7 +356,7 @@ index 3e82372..d96ba2c 100644
  // Implements b3ParallelForCallback
  static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex, void* context )
  {
-@@ -873,8 +1061,15 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
+@@ -862,8 +1047,15 @@ static void b3FinalizeBodiesTask( int startIndex, int endIndex, int workerIndex,
  
  			float safetyFactor = body->safetyFactor;
  			float maxMotion = b3MaxFloat( maxDeltaPosition, maxVelocity * timeStep );
@@ -377,7 +374,7 @@ index 3e82372..d96ba2c 100644
  			{
  				// This flag is used for debug draw and contact recycling.
  				sim->flags |= b3_isFast;
-@@ -1525,7 +1720,14 @@ static void b3BulletBodyTask( int startIndex, int endIndex, int workerIndex, voi
+@@ -1514,7 +1706,14 @@ static void b3BulletBodyTask( int startIndex, int endIndex, int workerIndex, voi
  	for ( int i = startIndex; i < endIndex; ++i )
  	{
  		int simIndex = stepContext->bulletBodies[i];

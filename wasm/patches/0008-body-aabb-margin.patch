@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 3d99716..39d4aa5 100644
+index e0dbf82..2e43c45 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -777,6 +777,16 @@ B3_API void b3Body_EnableContinuous( b3BodyId bodyId, bool flag );
+@@ -792,6 +792,16 @@ B3_API void b3Body_EnableContinuous( b3BodyId bodyId, bool flag );
  /// Is continuous collision enabled for this body?
  B3_API bool b3Body_IsContinuousEnabled( b3BodyId bodyId );
  
@@ -20,10 +20,10 @@ index 3d99716..39d4aa5 100644
  /// Normally rotation speed is clamped to improve CCD. However, this clamping is unnecessary for
  /// bodies that only rotate fast around an axis of symmetry.
 diff --git a/src/body.c b/src/body.c
-index 0896b70..04f6e8c 100644
+index 9a1d0f2..765450b 100644
 --- a/src/body.c
 +++ b/src/body.c
-@@ -306,6 +306,7 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
+@@ -298,6 +298,7 @@ b3BodyId b3CreateBody( b3WorldId worldId, const b3BodyDef* def )
  	body->bodyMoveIndex = B3_NULL_INDEX;
  	body->id = bodyId;
  	body->sleepThreshold = def->sleepThreshold;
@@ -31,7 +31,7 @@ index 0896b70..04f6e8c 100644
  	body->sleepTime = 0.0f;
  	body->sleepVelocity = 0.0f;
  	body->safetyFactor = def->safetyFactor;
-@@ -2516,6 +2517,37 @@ void b3Body_EnableContinuous( b3BodyId bodyId, bool flag )
+@@ -2456,6 +2457,37 @@ void b3Body_EnableContinuous( b3BodyId bodyId, bool flag )
  	}
  }
  
@@ -70,10 +70,10 @@ index 0896b70..04f6e8c 100644
  {
  	b3World* world = b3GetWorld( bodyId.world0 );
 diff --git a/src/body.h b/src/body.h
-index b5c01db..f08e63e 100644
+index 7978034..328f42e 100644
 --- a/src/body.h
 +++ b/src/body.h
-@@ -115,6 +115,9 @@ typedef struct b3Body
+@@ -93,6 +93,9 @@ typedef struct b3Body
  
  	float sleepThreshold;
  	float sleepTime;
@@ -84,7 +84,7 @@ index b5c01db..f08e63e 100644
  	float safetyFactor;
  	float mass;
 diff --git a/src/recording_ops.inl b/src/recording_ops.inl
-index ce1a9e9..7349c83 100644
+index 493107f..c611976 100644
 --- a/src/recording_ops.inl
 +++ b/src/recording_ops.inl
 @@ -75,6 +75,7 @@ B3_REC_OP( 0x39, BodyEnableHitEvents, RET_NONE, ARG( BODYID, body ) ARG( BOOL, f
@@ -96,10 +96,10 @@ index ce1a9e9..7349c83 100644
  // Shape create/destroy
  B3_REC_OP( 0x40, CreateSphereShape, RET_SHAPEID, ARG( BODYID, body ) ARG( SHAPEDEF, def ) ARG( SPHERE, sphere ) )
 diff --git a/src/replay.c b/src/replay.c
-index 694f112..fd4dde6 100644
+index 38fdaea..c772e34 100644
 --- a/src/replay.c
 +++ b/src/replay.c
-@@ -992,6 +992,11 @@ static void b3RecDispatch_BodyEnableContinuous( const b3RecArgs_BodyEnableContin
+@@ -1019,6 +1019,11 @@ static void b3RecDispatch_BodyEnableContinuous( const b3RecArgs_BodyEnableContin
  	b3Body_EnableContinuous( b3RecMakeBodyId( rdr, a->body ), a->flag );
  }
  
@@ -112,7 +112,7 @@ index 694f112..fd4dde6 100644
  {
  	b3Body_EnableContactRecycling( b3RecMakeBodyId( rdr, a->body ), a->flag );
 diff --git a/src/shape.c b/src/shape.c
-index 37237b3..a5d585c 100644
+index 9a51847..e94cb7f 100644
 --- a/src/shape.c
 +++ b/src/shape.c
 @@ -25,8 +25,15 @@ static b3Shape* b3GetShape( b3World* world, b3ShapeId shapeId )
@@ -141,44 +141,44 @@ index 37237b3..a5d585c 100644
  	shape->aabb = (b3AABB){ b3Vec3_zero, b3Vec3_zero };
  	world->fatAABBs.data[shapeId] = (b3AABB){ b3Vec3_zero, b3Vec3_zero };
  	shape->nameId = b3AddName( &world->names, def->name );
-@@ -1696,7 +1703,7 @@ void b3Shape_SetSphere( b3ShapeId shapeId, const b3Sphere* sphere )
- 
+@@ -1721,7 +1728,7 @@ void b3Shape_SetSphere( b3ShapeId shapeId, const b3Sphere* sphere )
  	shape->sphere = *sphere;
  	shape->type = b3_sphereShape;
+ 	shape->localCentroid = b3GetShapeCentroid( shape );
 -	shape->aabbMargin = b3ComputeShapeMargin( shape );
 +	shape->aabbMargin = b3ComputeShapeMargin( world, shape );
  
  	// need to wake bodies so they can react to the shape change
  	bool wakeBodies = true;
-@@ -1724,7 +1731,7 @@ void b3Shape_SetCapsule( b3ShapeId shapeId, const b3Capsule* capsule )
- 
+@@ -1752,7 +1759,7 @@ void b3Shape_SetCapsule( b3ShapeId shapeId, const b3Capsule* capsule )
  	shape->capsule = *capsule;
  	shape->type = b3_capsuleShape;
+ 	shape->localCentroid = b3GetShapeCentroid( shape );
 -	shape->aabbMargin = b3ComputeShapeMargin( shape );
 +	shape->aabbMargin = b3ComputeShapeMargin( world, shape );
  
  	// need to wake bodies so they can react to the shape change
  	bool wakeBodies = true;
-@@ -1773,7 +1780,7 @@ void b3Shape_SetHull( b3ShapeId shapeId, const b3HullData* hull )
- 
+@@ -1803,7 +1810,7 @@ void b3Shape_SetHull( b3ShapeId shapeId, const b3HullData* hull )
  	shape->hull = data;
  	shape->type = b3_hullShape;
+ 	shape->localCentroid = b3GetShapeCentroid( shape );
 -	shape->aabbMargin = b3ComputeShapeMargin( shape );
 +	shape->aabbMargin = b3ComputeShapeMargin( world, shape );
  
  	// need to wake bodies so they can react to the shape change
  	bool wakeBodies = true;
-@@ -1810,7 +1817,7 @@ void b3Shape_SetMesh( b3ShapeId shapeId, const b3MeshData* meshData, b3Vec3 scal
- 	shape->mesh.data = meshData;
+@@ -1841,7 +1848,7 @@ void b3Shape_SetMesh( b3ShapeId shapeId, const b3MeshData* meshData, b3Vec3 scal
  	shape->mesh.scale = b3SafeScale( scale );
  	shape->type = b3_meshShape;
+ 	shape->localCentroid = b3GetShapeCentroid( shape );
 -	shape->aabbMargin = b3ComputeShapeMargin( shape );
 +	shape->aabbMargin = b3ComputeShapeMargin( world, shape );
  
  	// need to wake bodies so they can react to the shape change
  	bool wakeBodies = true;
 diff --git a/src/shape.h b/src/shape.h
-index 1c47a0d..b4d7f48 100644
+index dbf9f4d..b97d1ac 100644
 --- a/src/shape.h
 +++ b/src/shape.h
 @@ -90,6 +90,9 @@ void b3DestroyShapeProxy( b3Shape* shape, b3BroadPhase* bp );

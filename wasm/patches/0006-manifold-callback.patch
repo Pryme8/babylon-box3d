@@ -1,8 +1,8 @@
 diff --git a/include/box3d/box3d.h b/include/box3d/box3d.h
-index 0e48313..3d99716 100644
+index ed5dfce..e0dbf82 100644
 --- a/include/box3d/box3d.h
 +++ b/include/box3d/box3d.h
-@@ -193,6 +193,9 @@ B3_API void b3World_SetCustomFilterCallback( b3WorldId worldId, b3CustomFilterFc
+@@ -215,6 +215,9 @@ B3_API void b3World_SetCustomFilterCallback( b3WorldId worldId, b3CustomFilterFc
  /// Register the pre-solve callback. This is optional.
  B3_API void b3World_SetPreSolveCallback( b3WorldId worldId, b3PreSolveFcn* fcn, void* context );
  
@@ -13,12 +13,12 @@ index 0e48313..3d99716 100644
  /// is left as a decision for the application. Usually in m/s^2.
  /// @see b3WorldDef
 diff --git a/include/box3d/types.h b/include/box3d/types.h
-index a0b9c1e..950d7d5 100644
+index d845b2b..1af5e3c 100644
 --- a/include/box3d/types.h
 +++ b/include/box3d/types.h
-@@ -96,6 +96,23 @@ typedef bool b3CustomFilterFcn( b3ShapeId shapeIdA, b3ShapeId shapeIdB, void* co
- typedef bool b3PreSolveFcn( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos point, b3Vec3 normal,
- 							void* context );
+@@ -151,6 +151,23 @@ typedef bool b3CustomFilterFcn( b3ShapeId shapeIdA, b3ShapeId shapeIdB, void* co
+ /// @ingroup world
+ typedef bool b3PreSolveFcn( b3ShapeId shapeIdA, b3ShapeId shapeIdB, b3Pos point, b3Vec3 normal, void* context );
  
 +typedef struct b3Manifold b3Manifold;
 +
@@ -41,11 +41,11 @@ index a0b9c1e..950d7d5 100644
  /// Called for each shape found in the query.
  /// @see b3World_OverlapAABB
 diff --git a/src/contact.c b/src/contact.c
-index b71affa..60e0e49 100644
+index 0bd4e4f..bdb8e04 100644
 --- a/src/contact.c
 +++ b/src/contact.c
-@@ -702,7 +702,7 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
- 	b3Vec3 tangentVelocityB = b3RotateVector( xfB.q, materialB->tangentVelocity );
+@@ -775,7 +775,7 @@ static bool b3UpdateConvexContact( b3World* world, int workerIndex, b3Contact* c
+ 	b3Vec3 tangentVelocityB = b3RotateVector( xfB->q, materialB->tangentVelocity );
  	contact->tangentVelocity = b3Sub( tangentVelocityA, tangentVelocityB );
  
 -	if ( world->preSolveFcn && ( contact->flags & b3_simEnablePreSolveEvents ) != 0 )
@@ -53,8 +53,8 @@ index b71affa..60e0e49 100644
  	{
  		b3ShapeId shapeIdA = { shapeA->id + 1, world->worldId, shapeA->generation };
  		b3ShapeId shapeIdB = { shapeB->id + 1, world->worldId, shapeB->generation };
-@@ -867,6 +867,43 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
- 		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, xfA, shapeB, xfB, flip, arena );
+@@ -946,6 +946,43 @@ bool b3UpdateContact( b3World* world, int workerIndex, b3Contact* contact, b3Sha
+ 		touching = b3UpdateConvexContact( world, workerIndex, contact, shapeA, transformA, shapeB, transformB, flip, arena );
  	}
  
 +	if ( touching && world->manifoldFcn != NULL &&
@@ -98,10 +98,10 @@ index b71affa..60e0e49 100644
  	{
  		b3Vec3 centerA = b3RotateVector( xfA.q, localCenterA );
 diff --git a/src/physics_world.c b/src/physics_world.c
-index ce86343..77bf31a 100644
+index 9e696a3..77dc2a2 100644
 --- a/src/physics_world.c
 +++ b/src/physics_world.c
-@@ -654,7 +654,11 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void*
+@@ -724,7 +724,11 @@ static void b3CollideTask( int startIndex, int endIndex, int workerIndex, void*
  		// Contact recycling optimization. Please cite this library if you use this optimization.
  		// This is inspired by persistent contact manifolds used in some physics engines, such as PhysX.
  		// However, this allows larger relative motion and has fewer tuning parameters (just one).
@@ -114,7 +114,7 @@ index ce86343..77bf31a 100644
  			 ( contact->flags & b3_contactRecycleFlag ) )
  		{
  			// The scalar part of b3InvMulQuat is just the quaternion dot product.
-@@ -3434,6 +3438,17 @@ void b3World_SetPreSolveCallback( b3WorldId worldId, b3PreSolveFcn* fcn, void* c
+@@ -3951,6 +3955,17 @@ void b3World_SetPreSolveCallback( b3WorldId worldId, b3PreSolveFcn* fcn, void* c
  	world->preSolveContext = context;
  }
  
@@ -131,12 +131,12 @@ index ce86343..77bf31a 100644
 +
  void b3World_SetGravity( b3WorldId worldId, b3Vec3 gravity )
  {
- 	b3World* world = b3GetWorldFromId( worldId );
+ 	B3_CHECK_INPUT( b3IsValidVec3( gravity ) );
 diff --git a/src/physics_world.h b/src/physics_world.h
-index 1436ee4..7583f9c 100644
+index 9e46dcf..6d17fbe 100644
 --- a/src/physics_world.h
 +++ b/src/physics_world.h
-@@ -259,6 +259,9 @@ typedef struct b3World
+@@ -261,6 +261,9 @@ typedef struct b3World
  	b3PreSolveFcn* preSolveFcn;
  	void* preSolveContext;
  
