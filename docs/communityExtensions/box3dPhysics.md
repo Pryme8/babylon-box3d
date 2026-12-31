@@ -48,6 +48,8 @@ Box3D is a different engine, so parts of the API map onto it approximately and a
 npm add @babylonjs/core babylon-box3d
 ```
 
+It works with Babylon.js 8 and 9, and is tested against 8.56.2 and 9.26.1.
+
 ```typescript
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import "@babylonjs/core/Physics/joinedPhysicsEngineComponent"; // adds scene.enablePhysics
